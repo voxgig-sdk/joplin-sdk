@@ -5,7 +5,7 @@ require "json"
 require_relative "../Joplin_sdk"
 require_relative "runner"
 
-class TagEntityTest < Minitest::Test
+class Joplin::TagEntityTest < Minitest::Test
   # main.kit.test.live.strict is true (the default is true): a live
   # request that fails, or a live test missing an input it needs,
   # fails the test.
@@ -36,7 +36,7 @@ class TagEntityTest < Minitest::Test
     end
   end
 
-  # Feature #4: the entity stream(action, ...) method runs the op pipeline and
+  # The entity stream(action, ...) method runs the op pipeline and
   # returns an Enumerator over result items. With the streaming feature active
   # it yields the feature's incremental output; otherwise it falls back to the
   # materialised list so stream always yields.
@@ -134,6 +134,20 @@ class TagEntityTest < Minitest::Test
     assert_operator hook.unexpected, :>, fired
   end
 
+  def test_validate_list_response
+    cfg = JoplinConfig.shared_config
+    unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
+      skip("feature not present in this SDK: validate")
+    end
+    opts = { "feature" => { "validate" => { "active" => true, "request" => false, "response" => true } } }
+    listed = JoplinSDK.test({ "entity" => { "tag" => { "v1" => {  } } } }, opts).Tag(nil).list(nil, nil)
+    assert_equal ["v1"], listed.map { |ent| ent.data_get["id"] }
+    err = assert_raises(StandardError) do
+      JoplinSDK.test({ "entity" => { "tag" => { "v1" => { "created_time" => "x" } } } }, opts).Tag(nil).list(nil, nil)
+    end
+    assert_equal "validate_failed", err.code
+  end
+
   def test_validate
     cfg = JoplinConfig.shared_config
     unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
@@ -157,8 +171,52 @@ class TagEntityTest < Minitest::Test
         return
       end
     end
+    if setup[:live] && ENV["VOXGIG_GETONLY_GUARD"] == "TRUE"
+      puts "LIVE STEP {\"id\":\"tag.create.0\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs POST /tags\"}"
+      puts "LIVE STEP {\"id\":\"tag.update.2\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs PUT /tags/{id}\"}"
+      puts "LIVE STEP {\"id\":\"tag.remove.4\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs DELETE /tags/{id}\"}"
+      puts "LIVE STEP {\"id\":\"tag.list.5\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: checks a removal this run does not make\"}"
+    client = setup[:client]
+    if setup[:live]
+      _live_id = setup[:synthetic_only] ? nil : setup[:idmap]["tag01"]
+      Runner.live_pace
+      Runner.live_existing(setup, LIVE_STRICT, "tag", "id", _live_id) do
+        client.Tag(nil).list({}, nil)
+      end
+    end
+
+    # Bootstrap entity data from existing test data.
+    tag_ref01_data_raw = Vs.items(Helpers.to_map(
+      Vs.getpath(setup[:data], "existing.tag")))
+    tag_ref01_data = nil
+    if tag_ref01_data_raw.length > 0
+      tag_ref01_data = Helpers.to_map(tag_ref01_data_raw[0][1])
+    end
+
+    Runner.live_pace if setup[:live]
+    # LIST
+    tag_ref01_ent = client.Tag(nil)
+    tag_ref01_match = {}
+
+    tag_ref01_list_result = tag_ref01_ent.list(tag_ref01_match, nil)
+    assert tag_ref01_list_result.is_a?(Array)
+
+    Runner.live_pace if setup[:live]
+    # LOAD
+    tag_ref01_match_dt0 = {
+      "id" => tag_ref01_data["id"],
+    }
+    tag_ref01_data_dt0_loaded = tag_ref01_ent.load(tag_ref01_match_dt0, nil)
+    tag_ref01_data_dt0_load_result = Helpers.to_map(tag_ref01_data_dt0_loaded.respond_to?(:data_get) ? tag_ref01_data_dt0_loaded.data_get : tag_ref01_data_dt0_loaded)
+    assert !tag_ref01_data_dt0_load_result.nil?
+    assert Runner.live_same_id(tag_ref01_data_dt0_load_result["id"], tag_ref01_data["id"])
+
+      return
+    end
+
     client = setup[:client]
 
+    Runner.live_pace if setup[:live]
     # CREATE
     tag_ref01_ent = client.Tag(nil)
     tag_ref01_data = Helpers.to_map(Vs.getprop(
@@ -169,6 +227,7 @@ class TagEntityTest < Minitest::Test
     assert !tag_ref01_data.nil?
     assert !tag_ref01_data["id"].nil?
 
+    Runner.live_pace if setup[:live]
     # LIST
     tag_ref01_match = {}
 
@@ -180,6 +239,7 @@ class TagEntityTest < Minitest::Test
       { "id" => tag_ref01_data["id"] })
     assert !Vs.isempty(found_item)
 
+    Runner.live_pace if setup[:live]
     # UPDATE
     tag_ref01_data_up0_up = {
       "id" => tag_ref01_data["id"],
@@ -192,9 +252,10 @@ class TagEntityTest < Minitest::Test
     tag_ref01_resdata_up0_result = tag_ref01_ent.update(tag_ref01_data_up0_up, nil)
     tag_ref01_resdata_up0 = Helpers.to_map(tag_ref01_resdata_up0_result.respond_to?(:data_get) ? tag_ref01_resdata_up0_result.data_get : tag_ref01_resdata_up0_result)
     assert !tag_ref01_resdata_up0.nil?
-    assert_equal tag_ref01_resdata_up0["id"], tag_ref01_data_up0_up["id"]
+    assert Runner.live_same_id(tag_ref01_resdata_up0["id"], tag_ref01_data_up0_up["id"])
     assert_equal tag_ref01_resdata_up0[tag_ref01_markdef_up0_name], tag_ref01_markdef_up0_value
 
+    Runner.live_pace if setup[:live]
     # LOAD
     tag_ref01_match_dt0 = {
       "id" => tag_ref01_data["id"],
@@ -202,14 +263,16 @@ class TagEntityTest < Minitest::Test
     tag_ref01_data_dt0_loaded = tag_ref01_ent.load(tag_ref01_match_dt0, nil)
     tag_ref01_data_dt0_load_result = Helpers.to_map(tag_ref01_data_dt0_loaded.respond_to?(:data_get) ? tag_ref01_data_dt0_loaded.data_get : tag_ref01_data_dt0_loaded)
     assert !tag_ref01_data_dt0_load_result.nil?
-    assert_equal tag_ref01_data_dt0_load_result["id"], tag_ref01_data["id"]
+    assert Runner.live_same_id(tag_ref01_data_dt0_load_result["id"], tag_ref01_data["id"])
 
+    Runner.live_pace if setup[:live]
     # REMOVE
     tag_ref01_match_rm0 = {
       "id" => tag_ref01_data["id"],
     }
     tag_ref01_ent.remove(tag_ref01_match_rm0, nil)
 
+    Runner.live_pace if setup[:live]
     # LIST
     tag_ref01_match_rt0 = {}
 

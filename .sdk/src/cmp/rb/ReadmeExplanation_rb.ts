@@ -9,8 +9,15 @@ const ReadmeExplanation = cmp(function ReadmeExplanation(props: any) {
 
 The Ruby SDK uses plain Ruby hashes throughout rather than typed
 objects. This mirrors the dynamic nature of the API and keeps the
-SDK flexible — no code generation is needed when the API schema
-changes.
+SDK flexible: code that works with the hashes needs no regeneration
+when the API schema changes. The typed models in
+\`${model.const.Name}_types.rb\` follow the schema only when the SDK is
+regenerated.
+
+The entity classes and the typed models are declared under the
+\`${model.const.Name}\` module, and the vendored struct library is
+\`${model.const.Name}Struct\`, so SDKs generated for different APIs load
+into one process side by side.
 
 Use \`Helpers.to_map()\` to safely validate that a value is a hash.
 
@@ -24,7 +31,7 @@ rb/
 ├── features.rb                -- Feature factory
 ├── core/                      -- Core types and context
 ├── entity/                    -- Entity implementations
-├── feature/                   -- Built-in features (Base, Test, Log)
+├── feature/                   -- Feature implementations
 ├── utility/                   -- Utility functions and struct library
 └── test/                      -- Test suites
 \`\`\`

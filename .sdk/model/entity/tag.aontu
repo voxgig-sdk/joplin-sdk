@@ -111,10 +111,12 @@ main: kit: entity: tag: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
                 or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -143,6 +145,9 @@ main: kit: entity: tag: {
             }
           ]
           t: {
+            page: {
+              more: "`body.has_more`"
+            }
             req: "`reqdata`"
             res: "`body.items`"
           }
@@ -156,32 +161,40 @@ main: kit: entity: tag: {
           g: {
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
                 or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
               {
+                explode: true
                 k: "query"
                 n: "order_by"
                 or: "order_by"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
               {
+                explode: true
                 k: "query"
                 n: "order_dir"
                 or: "order_dir"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
               {
                 ex: 1
+                explode: true
                 k: "query"
                 n: "page"
                 or: "page"
                 r: false
+                style: "form"
                 t: "`$INTEGER`"
               }
             ]
@@ -198,6 +211,9 @@ main: kit: entity: tag: {
             }
           ]
           t: {
+            page: {
+              more: "`body.has_more`"
+            }
             req: "`reqdata`"
             res: "`body.items`"
           }
@@ -225,10 +241,12 @@ main: kit: entity: tag: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
                 or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]

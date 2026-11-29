@@ -48,7 +48,7 @@ class TestNoteEntity:
         assert ent is not None
 
     def test_should_stream(self):
-        # Feature #4: the entity stream(action, ...) method runs the op
+        # The entity stream(action, ...) method runs the op
         # pipeline and yields result items. With the streaming feature active
         # it yields the feature's incremental output; otherwise it falls back
         # to the materialised list so stream always yields.
@@ -114,6 +114,16 @@ class TestNoteEntity:
         assert client.Note(None).list(None, {"throw": False}) is None
         assert fired < hook.unexpected
 
+    def test_should_validate_each_listed_record(self):
+        if "validate" not in (shared_config().get("feature") or {}):
+            pytest.skip("feature not present in this SDK: validate")
+        opts = {"feature": {"validate": {"active": True, "request": False, "response": True}}}
+        listed = JoplinSDK.test({"entity": {"note": {"v1": {}}}}, opts).Note(None).list(None, None)
+        assert ["v1"] == [ent.data_get().get("id") for ent in listed]
+        with pytest.raises(Exception) as err:
+            JoplinSDK.test({"entity": {"note": {"v1": {"altitude": "x"}}}}, opts).Note(None).list(None, None)
+        assert "validate_failed" == getattr(err.value, "code", None)
+
     def test_should_refuse_an_invalid_request(self):
         if "validate" not in (shared_config().get("feature") or {}):
             pytest.skip("feature not present in this SDK: validate")
@@ -134,8 +144,17 @@ class TestNoteEntity:
             if _skip:
                 pytest.skip(_reason or "skipped via sdk-test-control.json")
                 return
+        if setup["live"] and os.environ.get("VOXGIG_GETONLY_GUARD") == "TRUE":
+            print("LIVE STEP {\"id\":\"note.create.0\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs POST /notes\"}")
+            print("LIVE STEP {\"id\":\"note.update.2\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs PUT /notes/{id}\"}")
+            print("LIVE STEP {\"id\":\"note.remove.4\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs DELETE /notes/{id}\"}")
+            print("LIVE STEP {\"id\":\"note.list.5\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: checks a removal this run does not make\"}")
+            return self._run_get_only_flow(setup)
+
         client = setup["client"]
 
+        if setup["live"]:
+            runner.live_pace()
         # CREATE
         note_ref01_ent = client.Note(None)
         note_ref01_data = helpers.to_map(vs.getprop(
@@ -145,6 +164,8 @@ class TestNoteEntity:
         assert note_ref01_data is not None
         assert note_ref01_data["id"] is not None
 
+        if setup["live"]:
+            runner.live_pace()
         # LIST
         note_ref01_match = {}
 
@@ -156,6 +177,8 @@ class TestNoteEntity:
             {"id": note_ref01_data["id"]})
         assert not vs.isempty(found_item)
 
+        if setup["live"]:
+            runner.live_pace()
         # UPDATE
         note_ref01_data_up0_up = {
             "id": note_ref01_data["id"],
@@ -167,9 +190,11 @@ class TestNoteEntity:
 
         note_ref01_resdata_up0 = helpers.to_map(runner.entity_data(note_ref01_ent.update(note_ref01_data_up0_up, None)))
         assert note_ref01_resdata_up0 is not None
-        assert note_ref01_resdata_up0["id"] == note_ref01_data_up0_up["id"]
+        assert runner.live_same_id(note_ref01_resdata_up0.get("id"), note_ref01_data_up0_up["id"])
         assert note_ref01_resdata_up0[note_ref01_markdef_up0_name] == note_ref01_markdef_up0_value
 
+        if setup["live"]:
+            runner.live_pace()
         # LOAD
         note_ref01_match_dt0 = {
             "id": note_ref01_data["id"],
@@ -177,14 +202,18 @@ class TestNoteEntity:
         note_ref01_data_dt0_loaded = note_ref01_ent.load(note_ref01_match_dt0, None)
         note_ref01_data_dt0_load_result = helpers.to_map(runner.entity_data(note_ref01_data_dt0_loaded))
         assert note_ref01_data_dt0_load_result is not None
-        assert note_ref01_data_dt0_load_result["id"] == note_ref01_data["id"]
+        assert runner.live_same_id(note_ref01_data_dt0_load_result.get("id"), note_ref01_data["id"])
 
+        if setup["live"]:
+            runner.live_pace()
         # REMOVE
         note_ref01_match_rm0 = {
             "id": note_ref01_data["id"],
         }
         note_ref01_ent.remove(note_ref01_match_rm0, None)
 
+        if setup["live"]:
+            runner.live_pace()
         # LIST
         note_ref01_match_rt0 = {}
 
@@ -195,6 +224,43 @@ class TestNoteEntity:
             runner.entity_list_to_data(note_ref01_list_rt0_result),
             {"id": note_ref01_data["id"]})
         assert vs.isempty(not_found_item)
+
+
+    def _run_get_only_flow(self, setup):
+        client = setup["client"]
+        if setup["live"]:
+            _live_id = None if setup.get("synthetic_only") else setup["idmap"].get("note01")
+            runner.live_pace()
+            runner.live_existing(setup, LIVE_STRICT, "note",
+                                 lambda: client.Note(None).list({}, None),
+                                 "id", _live_id)
+
+        # Bootstrap entity data from existing test data.
+        note_ref01_data_raw = vs.items(helpers.to_map(
+            vs.getpath(setup["data"], "existing.note")))
+        note_ref01_data = None
+        if len(note_ref01_data_raw) > 0:
+            note_ref01_data = helpers.to_map(note_ref01_data_raw[0][1])
+
+        if setup["live"]:
+            runner.live_pace()
+        # LIST
+        note_ref01_ent = client.Note(None)
+        note_ref01_match = {}
+
+        note_ref01_list_result = note_ref01_ent.list(note_ref01_match, None)
+        assert isinstance(note_ref01_list_result, list)
+
+        if setup["live"]:
+            runner.live_pace()
+        # LOAD
+        note_ref01_match_dt0 = {
+            "id": note_ref01_data["id"],
+        }
+        note_ref01_data_dt0_loaded = note_ref01_ent.load(note_ref01_match_dt0, None)
+        note_ref01_data_dt0_load_result = helpers.to_map(runner.entity_data(note_ref01_data_dt0_loaded))
+        assert note_ref01_data_dt0_load_result is not None
+        assert runner.live_same_id(note_ref01_data_dt0_load_result.get("id"), note_ref01_data["id"])
 
 
 

@@ -4,28 +4,25 @@ import {
   File,
   Folder,
   cmp,
-  isHttpBasicAuth,
-  resolveAuthIn,
-  resolveAuthName,
-  resolveAuthPrefix,
+  fact,
 } from '@voxgig/sdkgen'
 
 
 import {
   KIT,
-  getModelPath,
 } from '@voxgig/apidef'
 
 
 const PrepareAuth = cmp(async function PrepareAuth(props: any) {
   const { target } = props
   const { model } = props.ctx$
+  const authFact = fact(model.main[KIT], 'auth')
 
-  const active = authSwitchedOn(model)
-  const where = resolveAuthIn(model)
-  const name = resolveAuthName(model)
-  const prefix = resolveAuthPrefix(model)
-  const basic = isHttpBasicAuth(model)
+  const active = !authFact.suppressed
+  const where = authFact.in
+  const name = authFact.name
+  const prefix = authFact.prefix
+  const basic = authFact.basic
 
   Folder({ name: 'utility' }, () => {
     File({ name: 'prepare_auth.c' }, () => {
@@ -33,13 +30,6 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
     })
   })
 })
-
-
-function authSwitchedOn(model: any): boolean {
-  const auth = getModelPath(model, `main.${KIT}.config.auth`,
-    { only_active: false, required: false })
-  return !(null != auth && false === auth.active)
-}
 
 
 type AuthSpec = {
@@ -58,8 +48,8 @@ function render(spec: AuthSpec): string {
 //
 // GENERATED, not templated - see PrepareAuth_c.
 //
-// This API declares no authentication, so there is no credential to place.
-// The function stays in the pipeline because make_spec calls it
+// This SDK is configured with authentication off, so there is no credential
+// to place. The function stays in the pipeline because make_spec calls it
 // unconditionally.
 
 #include "sdk.h"
@@ -89,7 +79,7 @@ Spec* prepare_auth_util(Context* ctx, PNError** err) {
 
   const bag = bagName(spec.where)
 
-  const head = `// prepare_auth utility (mirrors utility/prepare_auth.rs).
+  const preamble = (joins: boolean) => `// prepare_auth utility (mirrors utility/prepare_auth.rs).
 //
 // GENERATED, not templated: where the credential goes - header, query or
 // cookie, and under what name - is a fact about THIS API, and tm/ can only
@@ -97,7 +87,7 @@ Spec* prepare_auth_util(Context* ctx, PNError** err) {
 
 #include "sdk.h"
 
-${header ? `#include <stdio.h>
+${joins ? `#include <stdio.h>
 ` : ''}#include <stdlib.h>
 #include <string.h>
 
@@ -131,7 +121,9 @@ static const char* auth_name(voxgig_value* options) {
   const char* name = voxgig_is_string(v) ? voxgig_as_string(v) : NULL;
   return (NULL == name || '\\0' == name[0]) ? CRED_NAME : name;
 }`}
-${header ? JOIN_HELPER : ''}${cookie ? COOKIE_HELPER : ''}
+${joins ? JOIN_HELPER : ''}${cookie ? COOKIE_HELPER : ''}${header ? OWN_HELPER : ''}`
+
+  const head = `
 // Places or clears the credential under name, the one in effect.
 static Spec* prepare_auth_as(Context* ctx, Spec* spec, voxgig_value* ${bag},
                              voxgig_value* options,${withBasic ? ' voxgig_value* auth,' : ''} const char* name,
@@ -207,7 +199,7 @@ ${setHeader('b64', 6)}
   }
 `
 
-  return head + basicBlock + `
+  const body = head + basicBlock + `
   if (skip) {
 ${clear(spec.where, 'name', 4)}
   } else {
@@ -227,7 +219,8 @@ Spec* prepare_auth_util(Context* ctx, PNError** err) {
 
   voxgig_value* ${bag} = spec->${bag};
   voxgig_value* options = ctx->client ? sdk_options_map(ctx->client) : ctx->options;
-
+${header ? `  if (own_header(ctx, options)) return spec;
+` : ''}
   voxgig_value* auth = getp(options, "auth");
   if (v_is_noval(auth) || v_is_null(auth)) {
 ${clear(spec.where, 'CRED_NAME', 4)}
@@ -247,7 +240,48 @@ ${header ? `
   return prepare_auth_as(ctx, spec, ${bag}, options, auth_name(options), err);`}
 }
 `
+
+  // Any placement but query and cookie takes the header branch, which joins
+  // a prefix, so the helper goes with its callers rather than with `header`.
+  return preamble(/\bauth_join\(/.test(body)) + body
 }
+
+
+const OWN_HELPER = `
+static bool ascii_same(const char* a, const char* b) {
+  for (; *a && *b; a++, b++) {
+    char x = ('A' <= *a && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+    char y = ('A' <= *b && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+    if (x != y) return false;
+  }
+  return *a == *b;
+}
+
+// A call passing the credential header as an argument its operation
+// declares sends that value, under the declared or the run-time name.
+static bool own_header(Context* ctx, voxgig_value* options) {
+  voxgig_value* rt = getpath2(options, "auth", "name");
+  const char* runtime = voxgig_is_string(rt) && '\\0' != voxgig_as_string(rt)[0]
+    ? voxgig_as_string(rt) : NULL;
+  voxgig_value* hargs = call_args(ctx, "header");
+  voxgig_list* hl = voxgig_as_list(hargs);
+  bool own = false;
+  for (size_t i = 0; i < hl->len; i++) {
+    voxgig_list* arg = voxgig_as_list(hl->items[i]);
+    voxgig_value* val = arg->items[2];
+    if (v_is_noval(val) || v_is_null(val)) continue;
+    const char* wire = voxgig_as_string(arg->items[1]);
+    if (!ascii_same(wire, CRED_NAME) && (NULL == runtime || !ascii_same(wire, runtime))) continue;
+    // A redirect to another origin drops what the registry knows.
+    char* text = voxgig_stringify(val, -1);
+    clean_add_util(ctx, text);
+    free(text);
+    own = true;
+  }
+  voxgig_release(hargs);
+  return own;
+}
+`
 
 
 const JOIN_HELPER = `

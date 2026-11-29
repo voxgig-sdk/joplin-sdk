@@ -42,7 +42,7 @@ module JoplinConfig
             "now" => "`$FUNCTION`",
             "onEntry" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "idempotency" => {
@@ -64,7 +64,7 @@ module JoplinConfig
           "optspec" => {
             "keygen" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "metrics" => {
@@ -73,8 +73,9 @@ module JoplinConfig
           },
           "optspec" => {
             "now" => "`$FUNCTION`",
+            "sink" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "paging" => {
@@ -84,6 +85,7 @@ module JoplinConfig
             "cursorParam" => "cursor",
             "firstVar" => "first",
             "limitParam" => "limit",
+            "next" => "auto",
             "pageParam" => "page",
             "startPage" => 1,
           },
@@ -91,20 +93,20 @@ module JoplinConfig
             "limit" => "`$NUMBER`",
             "ops" => "`$LIST`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "ratelimit" => {
           "options" => {
             "active" => false,
-            "burst" => 5,
             "rate" => 5,
           },
           "optspec" => {
+            "burst" => "`$NUMBER`",
             "now" => "`$FUNCTION`",
             "sleep" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap",
         },
         "retry" => {
@@ -128,7 +130,7 @@ module JoplinConfig
             "jitter" => "`$BOOLEAN`",
             "sleep" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap",
         },
         "station" => {
@@ -143,7 +145,7 @@ module JoplinConfig
             "url" => "",
           },
           "optspec" => {},
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap",
         },
         "test" => {
@@ -154,7 +156,7 @@ module JoplinConfig
             "entity" => "`$MAP`",
             "net" => "`$MAP`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "base",
         },
         "timeout" => {
@@ -167,7 +169,7 @@ module JoplinConfig
             "now" => "`$FUNCTION`",
             "setTimer" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap",
         },
       },
@@ -299,6 +301,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -346,6 +351,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -707,6 +715,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -754,6 +765,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -1047,6 +1061,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -1094,6 +1111,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },

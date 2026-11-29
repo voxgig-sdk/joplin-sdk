@@ -19,9 +19,9 @@ module JoplinUtilities
 
   def self.field_arg?(ctx, name)
     ["header", "cookie", "query"].any? do |kind|
-      defs = ctx.point ? VoxgigStruct.getpath(ctx.point, "args.#{kind}") : nil
+      defs = ctx.point ? JoplinStruct.getpath(ctx.point, "args.#{kind}") : nil
       defs.is_a?(Array) && defs.any? do |ad|
-        VoxgigStruct.getprop(ad, "name") == name && true == VoxgigStruct.getprop(ad, "field")
+        JoplinStruct.getprop(ad, "name") == name && true == JoplinStruct.getprop(ad, "field")
       end
     end
   end
@@ -36,10 +36,10 @@ module JoplinUtilities
     point = ctx.point
     spec.step = "reqform" if spec
     data = JoplinUtilities.omit_keys(ctx.reqdata, JoplinUtilities.routed_arg_names(ctx))
-    transform = JoplinHelpers.to_map(VoxgigStruct.getprop(point, "transform"))
+    transform = JoplinHelpers.to_map(JoplinStruct.getprop(point, "transform"))
     return JoplinUtilities.strip_action(data) unless transform
-    reqform = VoxgigStruct.getprop(transform, "req")
+    reqform = JoplinStruct.getprop(transform, "req")
     return JoplinUtilities.strip_action(data) unless reqform
-    JoplinUtilities.strip_action(VoxgigStruct.transform({ "reqdata" => data }, reqform))
+    JoplinUtilities.strip_action(JoplinStruct.transform({ "reqdata" => data }, reqform))
   }
 end

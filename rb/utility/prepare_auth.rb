@@ -19,13 +19,13 @@ module JoplinUtilities
     end
 
     # The client's auth.name option, when set, replaces the name the API declares.
-    auth_name = VoxgigStruct.getpath(options, "auth.name")
+    auth_name = JoplinStruct.getpath(options, "auth.name")
     name = auth_name.is_a?(String) && !auth_name.empty? ? auth_name : QUERY_AUTH
 
     # A credential left under the declared name would travel beside the renamed one.
     query.delete(QUERY_AUTH) unless name == QUERY_AUTH
 
-    apikey = VoxgigStruct.getprop(options, OPTION_APIKEY, NOT_FOUND)
+    apikey = JoplinStruct.getprop(options, OPTION_APIKEY, NOT_FOUND)
 
     if apikey.nil? || (apikey.is_a?(String) && (apikey == NOT_FOUND || apikey == ""))
       query.delete(name)

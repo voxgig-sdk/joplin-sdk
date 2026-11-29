@@ -22,6 +22,7 @@ declare class JoplinEntityBase<D = any> {
     match(this: any, match?: Partial<D>): Partial<D>;
     stream(this: any, action: string, args?: any, callopts?: any): AsyncGenerator<any>;
     _streamSteps(this: any, ctx: Context): Promise<Error | undefined>;
+    _lateDone(this: any, ctx: Context): Promise<void>;
     toJSON(): any;
     toString(): string;
     [inspect.custom](): string;

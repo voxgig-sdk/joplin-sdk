@@ -6,6 +6,8 @@ import json
 
 from joplin_sdk.utility.voxgig_struct import voxgig_struct as vs
 
+_ENV_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env.local")
+
 
 class JoplinTestRunner:
     _env = {}
@@ -13,7 +15,7 @@ class JoplinTestRunner:
     @staticmethod
     def load_env_local():
         try:
-            with open("../../.env.local", "r", encoding="utf-8") as f:
+            with open(_ENV_LOCAL, "r", encoding="utf-8") as f:
                 content = f.read()
         except (FileNotFoundError, IOError):
             return
@@ -142,9 +144,9 @@ class JoplinTestRunner:
     def entity_data(v):
         """Extract the data map from an op result.
 
-        Every entity operation resolves to the ENTITY (see AGENTS.md), so a
-        flow test that wants the record takes this hop. A plain dict passes
-        through unchanged.
+        Every entity operation resolves to the ENTITY, so a flow test that
+        wants the record takes this hop. A plain dict passes through
+        unchanged.
         """
         if hasattr(v, "data_get") and callable(v.data_get):
             return v.data_get()
@@ -238,9 +240,10 @@ def live_describe(result):
         (" " + str(ctype).split(";")[0].strip() if ctype else "")
 
 
-def live_existing(setup, strict, name, list_call):
+def live_existing(setup, strict, name, list_call, field, fallback):
     """Finds the record a create-less flow reads live: the first its list
-    returns, put where the flow reads the fixture's existing records."""
+    returns, put where the flow reads the fixture's existing records. A
+    record with no value in the identity field takes the fallback identity."""
     try:
         found = list_call()
     except Exception as err:
@@ -249,8 +252,36 @@ def live_existing(setup, strict, name, list_call):
         live_miss(strict, "Live list discovery returned no list")
     if 0 == len(found):
         live_empty(f"The account has no {name} record to load")
+    record = entity_data(found[0])
+    if not isinstance(record, dict) or record.get(field) is None:
+        if fallback is None:
+            live_miss(strict, f"Live entity test blocked: the listed {name} record has no {field}, "
+                      "and neither *_ENTID nor the load route's example gives one")
+        record = {**(record if isinstance(record, dict) else {}), field: fallback}
     existing = setup["data"].setdefault("existing", {})
-    existing[name] = {"live01": entity_data(found[0])}
+    existing[name] = {"live01": record}
+
+
+def live_same_id(a, b):
+    """Identities compared by their string forms: a route parameter's
+    value is a string where the record may hold a number."""
+    if a is None or b is None:
+        return a is None and b is None
+    return _live_id_str(a) == _live_id_str(b)
+
+
+def _live_id_str(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def live_pace():
+    """Sleeps test.live.delayMs before a live request."""
+    import time
+    time.sleep(live_delay_ms() / 1000.0)
 
 
 def live_observe(live_env, strict):

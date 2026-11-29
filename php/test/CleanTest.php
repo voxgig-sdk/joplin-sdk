@@ -6,8 +6,8 @@ declare(strict_types=1);
 // The canary sweep: every credential slot holds a distinctive value, every
 // diagnostic feature this SDK ships is switched on with a capturing sink, a
 // real operation runs through every outcome, and every string that leaves
-// the SDK is searched for the canaries and their encoded forms. It also
-// proves its own sensitivity: with clean switched off the canary MUST show.
+// is searched for the canaries and their encoded forms; a second sweep does
+// the same for a body of bytes. With clean off the canary MUST show.
 
 require_once __DIR__ . '/../joplin_sdk.php';
 
@@ -33,6 +33,12 @@ class CleanTest extends TestCase
     ];
 
     private const MASK = '[redacted]';
+
+    // The marker a body of bytes carries.
+    private const CONTENT = 'CANARY-CONTENT-b7n3v9x1c5';
+
+    // The marker a response of bytes carries.
+    private const RESPONSE = 'CANARY-RESPONSE-k2m8q4w6z0';
 
     // Every form a canary can travel in.
     private static function forms(): array
@@ -71,6 +77,29 @@ class CleanTest extends TestCase
             if (str_contains($text, $f)) {
                 $found[] = $f;
             }
+        }
+        return $found;
+    }
+
+    // The forms bytes travel in once copied: a string prints as its text,
+    // and a dump of one shows its byte values (which print_r and var_export
+    // key by index), hex or base64.
+    private static function content_leaks(string $text, string $marker = self::CONTENT): array
+    {
+        $flat = preg_replace('/\s+/', '', $text) ?? $text;
+        $values = preg_replace(['/\[\d+\]=>/', '/\b\d+=>/'], [',', ''], $flat) ?? $flat;
+        $found = [];
+        if (str_contains($text, $marker)) {
+            $found[] = 'text';
+        }
+        if (str_contains($values, implode(',', unpack('C*', $marker)))) {
+            $found[] = 'byte values';
+        }
+        if (str_contains(strtolower($flat), bin2hex($marker))) {
+            $found[] = 'hex';
+        }
+        if (str_contains($flat, base64_encode($marker))) {
+            $found[] = 'base64';
         }
         return $found;
     }
@@ -123,6 +152,20 @@ class CleanTest extends TestCase
             'headers' => $h,
             'json' => function () use ($data) { return $data; },
             'body' => json_encode($data),
+        ];
+    }
+
+    // The marker under the type the response declares, as the default
+    // transport hands on a body it could not parse.
+    private static function unread_response(int $status, string $type): array
+    {
+        return [
+            'status' => $status,
+            'statusText' => $status < 400 ? 'OK' : 'ERR',
+            'headers' => ['content-type' => $type],
+            'json' => function () { return null; },
+            'body' => self::RESPONSE,
+            'unreadable' => true,
         ];
     }
 
@@ -224,6 +267,42 @@ class CleanTest extends TestCase
                 if ($ctx->ctrl->err instanceof JoplinError) {
                     $this->take('ctrl.err@PreUnexpected', $ctx->ctrl->err);
                 }
+            }
+        };
+    }
+
+    // Captures the request data as a hook would log it, before the spec
+    // exists and after: the other place a raw body sits, and the only one a
+    // stream does.
+    private static function reqdata_feature(\ArrayObject $sinks): JoplinBaseFeature
+    {
+        $key = count(self::$captures);
+        self::$captures[$key] = $sinks;
+        return new class ($key) extends JoplinBaseFeature {
+            public function __construct(private int $sinkkey)
+            {
+                parent::__construct();
+                $this->name = 'reqdata';
+                $this->version = '0.0.1';
+                $this->active = true;
+            }
+
+            private function take(string $name, JoplinContext $ctx): void
+            {
+                $sinks = CleanTest::$captures[$this->sinkkey];
+                foreach (CleanTest::surfaces($name, ($ctx->utility->clean)($ctx, $ctx->reqdata)) as $s) {
+                    $sinks[] = $s;
+                }
+            }
+
+            public function PreSpec(JoplinContext $ctx): void
+            {
+                $this->take('reqdata@PreSpec', $ctx);
+            }
+
+            public function PreRequest(JoplinContext $ctx): void
+            {
+                $this->take('reqdata@PreRequest', $ctx);
             }
         };
     }
@@ -410,21 +489,10 @@ class CleanTest extends TestCase
         return [self::construct($opts), $watcher];
     }
 
-    // The first operation that completes against a plain 200: with no
-    // arguments, else with every path parameter its points declare filled
-    // in. An entity accessor is a capitalised client method whose result
-    // answers get_name(), as the feature corpus runner finds them.
-    private static function usable_op(): ?array
+    // An entity accessor is a capitalised client method whose result answers
+    // get_name(), as the feature corpus runner finds them.
+    private static function accessors(object $plain): array
     {
-        $plain = self::construct([
-            'apikey' => self::CANARY['apikey'],
-            'utility' => [
-                'fetcher' => function (JoplinContext $_ctx, string $_url, array $_fetchdef): array {
-                    return [self::response(200, ['id' => 'i1']), null];
-                },
-            ],
-        ]);
-
         $found = [];
         foreach (get_class_methods($plain) as $m) {
             if (!preg_match('/^[A-Z]/', $m)) {
@@ -441,6 +509,24 @@ class CleanTest extends TestCase
             $found[$ent->get_name()] = $m;
         }
         ksort($found);
+        return $found;
+    }
+
+    // The first operation that completes against a plain 200: with no
+    // arguments, else with every path parameter its points declare filled
+    // in.
+    private static function usable_op(): ?array
+    {
+        $plain = self::construct([
+            'apikey' => self::CANARY['apikey'],
+            'utility' => [
+                'fetcher' => function (JoplinContext $_ctx, string $_url, array $_fetchdef): array {
+                    return [self::response(200, ['id' => 'i1']), null];
+                },
+            ],
+        ]);
+
+        $found = self::accessors($plain);
 
         $rank = ['list' => 0, 'load' => 1];
         $entities = JoplinConfig::shared_config()['entity'] ?? [];
@@ -475,7 +561,61 @@ class CleanTest extends TestCase
         return null;
     }
 
-    private static function drive(object $sdk, object $watcher, array $target, array $ctrl, \ArrayObject $sinks): array
+    // The first operation with a point that sends a raw body the model marks
+    // binary, with every path parameter of that point filled in.
+    private static function binary_op(): ?array
+    {
+        $plain = self::construct(['apikey' => self::CANARY['apikey']]);
+        $entities = JoplinConfig::shared_config()['entity'] ?? [];
+        foreach (self::accessors($plain) as $entname => $accessor) {
+            $ops = (array)($entities[$entname]['op'] ?? []);
+            ksort($ops);
+            foreach ($ops as $op => $opdef) {
+                if (!method_exists($plain->$accessor(), (string)$op)) {
+                    continue;
+                }
+                foreach ((array)($opdef['points'] ?? []) as $point) {
+                    $body = $point['body'] ?? null;
+                    if (!is_array($body) || 'raw' !== ($body['kind'] ?? null)
+                        || true !== ($body['binary'] ?? null)) {
+                        continue;
+                    }
+                    $match = [];
+                    foreach ((array)($point['args']['params'] ?? []) as $p) {
+                        if (is_string($p['name'] ?? null)) {
+                            $match[$p['name']] = 'p1';
+                        }
+                    }
+                    if (null !== ($point['select']['$action'] ?? null)) {
+                        $match['$action'] = $point['select']['$action'];
+                    }
+                    return ['accessor' => $accessor, 'op' => (string)$op, 'match' => $match,
+                        'media' => $body['media'] ?? null];
+                }
+            }
+        }
+        return null;
+    }
+
+    // Every value this SDK accepts as a raw body. A stream is read once, so
+    // each run is handed its own.
+    private static function carriers(string $path): array
+    {
+        return [
+            'string' => fn () => self::CONTENT,
+            'stream' => function () {
+                $stream = fopen('php://memory', 'r+b');
+                fwrite($stream, self::CONTENT);
+                rewind($stream);
+                return $stream;
+            },
+            'file' => fn () => fopen($path, 'rb'),
+        ];
+    }
+
+    private static function drive(
+        object $sdk, object $watcher, array $target, array $ctrl, \ArrayObject $sinks, array $data = []
+    ): array
     {
         // What the caller passed and keeps; an array, so the call cannot
         // change it, but it is searched like the record the watcher reads.
@@ -486,7 +626,7 @@ class CleanTest extends TestCase
         $out = null;
         $err = null;
         try {
-            $out = $entity->$op($target['match'], $ctrl);
+            $out = $entity->$op(array_merge($target['match'], $data), $ctrl);
         } catch (\Throwable $e) {
             $err = $e;
         }
@@ -525,6 +665,11 @@ class CleanTest extends TestCase
 
     public function test_no_credential_leaves_the_sdk_in_any_form(): void
     {
+        $this->with_trace_args(fn () => $this->sweep());
+    }
+
+    private function with_trace_args(callable $run): void
+    {
         // PHP records a frame's arguments unless the ini says otherwise, and
         // they hold every context the failing frames were handed: clean strips
         // them, which the sweep sees only with them recorded. A production ini
@@ -536,7 +681,7 @@ class CleanTest extends TestCase
             throw new \ErrorException($str, 0, $no, $file, $line);
         });
         try {
-            $this->sweep();
+            $run();
         } finally {
             restore_error_handler();
             if (false !== $args) {
@@ -544,6 +689,12 @@ class CleanTest extends TestCase
             }
         }
     }
+
+    private const VARIANTS = [
+        'throw' => [],
+        'explain' => ['explain' => ['on' => true]],
+        'nothrow' => ['throw' => false, 'explain' => ['on' => true]],
+    ];
 
     private function sweep(): void
     {
@@ -556,14 +707,8 @@ class CleanTest extends TestCase
         $errors = [];
         $explains = [];
 
-        $variants = [
-            'throw' => [],
-            'explain' => ['explain' => ['on' => true]],
-            'nothrow' => ['throw' => false, 'explain' => ['on' => true]],
-        ];
-
         foreach (self::scenarios() as $sname => $respond) {
-            foreach ($variants as $vname => $ctrl) {
+            foreach (self::VARIANTS as $vname => $ctrl) {
                 [$sdk, $watcher] = self::make_sdk($respond, $sinks);
                 [$err, $explain] = self::drive($sdk, $watcher, $target, $ctrl, $sinks);
                 $key = $sname . '/' . $vname;
@@ -657,12 +802,12 @@ class CleanTest extends TestCase
         // and is not changed by it.
         $config = ['options' => ['clean' => ['keys' => 'zzsens', 'values' => self::CANARY['config']]]];
         $util = $hooked->get_utility();
-        $built = ($util->make_options)(new JoplinContext([
+        $cfgctx = new JoplinContext([
             'utility' => $util,
             'config' => $config,
             'options' => ['clean' => ['values' => self::CANARY['value']]],
-        ], null));
-        $cfgctx = new JoplinContext(['options' => $built], null);
+        ], null);
+        $cfgctx->options = ($util->make_options)($cfgctx);
         $seeded = ($util->clean)($cfgctx, 'config ' . self::CANARY['config'] . ' caller ' . self::CANARY['value']);
         $sinks[] = ['name' => 'config-clean', 'text' => (string)$seeded];
         $this->assertSame('config ' . self::MASK . ' caller ' . self::MASK, $seeded);
@@ -709,6 +854,13 @@ class CleanTest extends TestCase
         $frecord = $fclean($featured->get_root_ctx(), 'record PLAINRECORD-t5r3e1w9');
         $falias = $fclean($featured->get_root_ctx(), 'alias PLAINALIAS-m2n4b6v8');
         $frule = $fclean($featured->get_root_ctx(), 'rule PLAINRULE-k7j5h3g1');
+
+        // The clean registry holds every credential in plain form, and is no option.
+        $held = self::construct(['apikey' => self::CANARY['apikey']])->options_map();
+        $heldjson = (string)json_encode($held, JSON_PARTIAL_OUTPUT_ON_ERROR);
+        $this->assertSame(self::CANARY['apikey'], $held['apikey'] ?? null);
+        $this->assertSame([], self::leaks(preg_replace('/' . preg_quote(json_encode(self::CANARY['apikey']), '/') . '/',
+            '', $heldjson, 1)), 'options_map carries a credential beyond the option the caller set: ' . $heldjson);
 
         $leaked = [];
         $excerpt = '';
@@ -770,13 +922,18 @@ class CleanTest extends TestCase
 
     public function test_the_sweep_can_see_a_leak_clean_switched_off_shows_the_credential(): void
     {
+        $this->without_trace_args(fn () => $this->leak_control());
+    }
+
+    private function without_trace_args(callable $run): void
+    {
         // With clean off nothing strips the trace arguments, and var_export
         // renders the whole context through them: 43 MB of text on a
-        // 31-operation API (#292). The control proves the sweep sees a raw
+        // 31-operation API. The control proves the sweep sees a raw
         // value, which the arguments are not needed for.
         $args = ini_set('zend.exception_ignore_args', '1');
         try {
-            $this->leak_control();
+            $run();
         } finally {
             if (false !== $args) {
                 ini_set('zend.exception_ignore_args', $args);
@@ -817,5 +974,230 @@ class CleanTest extends TestCase
                 || str_contains($text, base64_encode(self::CANARY['apikey'] . ':' . self::CANARY['secret'])),
                 'the raw spec should carry the credential when clean is off');
         }
+    }
+
+    public function test_no_body_of_bytes_leaves_the_sdk_in_any_form(): void
+    {
+        $this->with_trace_args(fn () => $this->content_sweep());
+    }
+
+    private function content_sweep(): void
+    {
+        $target = self::binary_op();
+        if (null === $target) {
+            $this->markTestSkipped('no operation of this SDK sends a binary body; nothing to sweep');
+        }
+
+        $sinks = new \ArrayObject();
+        $given = [];
+        $sent = [];
+        $errors = [];
+        $explains = [];
+
+        $path = (string)tempnam(sys_get_temp_dir(), 'clean');
+        file_put_contents($path, self::CONTENT);
+        try {
+            $carriers = self::carriers($path);
+            foreach ($carriers as $carrier => $make) {
+                foreach (array_slice(self::scenarios(), 0, 4, true) as $sname => $respond) {
+                    foreach (self::VARIANTS as $vname => $ctrl) {
+                        $key = $carrier . '/' . $sname . '/' . $vname;
+                        // The transport is where the bytes are meant to arrive, whole.
+                        $seen = function (string $url, array $fetchdef) use ($respond, $key, &$sent): array {
+                            $sent[$key] = $fetchdef['body'] ?? null;
+                            return $respond($url, $fetchdef);
+                        };
+                        [$sdk, $watcher] = self::make_sdk($seen, $sinks, null, [self::reqdata_feature($sinks)]);
+                        $given[$key] = $make();
+                        [$err, $explain] = self::drive($sdk, $watcher, $target, $ctrl, $sinks,
+                            ['$body' => $given[$key]]);
+                        if (null !== $err) {
+                            $errors[$key] = $err;
+                        }
+                        if (null !== $explain) {
+                            $explains[$key] = $explain;
+                        }
+                        foreach (self::surfaces('sdk', $sdk) as $s) {
+                            $sinks[] = $s;
+                        }
+                    }
+                }
+            }
+
+            $leaked = [];
+            foreach ($sinks as $s) {
+                $found = self::content_leaks($s['text']);
+                if (0 < count($found)) {
+                    $leaked[] = $s['name'] . ' [' . implode(', ', $found) . ']';
+                }
+            }
+
+            // The one line the generator's compile lane reads.
+            fwrite(STDERR, sprintf("clean: content swept %d surface(s), %d leak(s)\n",
+                count($sinks), count($leaked)));
+
+            $this->assertSame(0, count($leaked),
+                'a body of bytes leaked through: ' . implode('; ', array_unique($leaked)));
+
+            // The request itself is untouched: what the transport was handed
+            // is the body.
+            foreach (array_keys($carriers) as $carrier) {
+                $body = $sent[$carrier . '/notfound/throw'] ?? null;
+                $this->assertSame(self::CONTENT, is_resource($body) ? stream_get_contents($body) : $body,
+                    $carrier . ': the transport was not handed the body');
+            }
+
+            // The positive half: where the body was, what describes it now
+            // is. A stream is read into the spec before the first attempt, so
+            // there it is bytes.
+            $desc = ['binary$' => 'bytes', 'size' => strlen(self::CONTENT), 'type' => $target['media']];
+            $stream = ['binary$' => 'stream', 'type' => $target['media']];
+            foreach (array_keys($carriers) as $carrier) {
+                $failed = $errors[$carrier . '/notfound/throw'] ?? null;
+                $this->assertInstanceOf(JoplinError::class, $failed, $carrier . ': the 404 scenario must throw');
+                $this->assertSame($desc, $failed->spec['body'] ?? null, $carrier . ': the thrown spec');
+                $explained = $explains[$carrier . '/ok/explain'] ?? [];
+                $this->assertSame($desc, $explained['spec']['body'] ?? null, $carrier . ': the explain record');
+                $this->assertSame($desc, $explained['fetchdef']['body'] ?? null,
+                    $carrier . ': the explained fetch definition');
+
+                // The request data holds what the caller gave: a stream is a
+                // stream there, and an equal string is the body wherever it
+                // sits.
+                $ctx = $failed->ctx();
+                $body = $given[$carrier . '/notfound/throw'];
+                $held = ($ctx->utility->clean)($ctx, ['reqdata' => $ctx->reqdata, 'copy' => self::CONTENT]);
+                $this->assertSame(is_string($body) ? $desc : $stream, $held['reqdata']['$body'] ?? null,
+                    $carrier . ': the request data');
+                $this->assertSame($desc, $held['copy'] ?? null, $carrier . ': an equal string');
+                $this->assertSame($body, $ctx->reqdata['$body'] ?? null, $carrier . ': the live request data');
+            }
+        } finally {
+            foreach ($given as $body) {
+                if (is_resource($body)) {
+                    fclose($body);
+                }
+            }
+            unlink($path);
+        }
+    }
+
+    public function test_the_sweep_can_see_a_body_clean_switched_off_shows_the_bytes(): void
+    {
+        $this->without_trace_args(fn () => $this->content_control());
+    }
+
+    private function content_control(): void
+    {
+        $target = self::binary_op();
+        if (null === $target) {
+            $this->markTestSkipped('no operation of this SDK sends a binary body; nothing to sweep');
+        }
+
+        $path = (string)tempnam(sys_get_temp_dir(), 'clean');
+        file_put_contents($path, self::CONTENT);
+        try {
+            foreach (self::carriers($path) as $carrier => $make) {
+                $sinks = new \ArrayObject();
+                [$sdk, $watcher] = self::make_sdk(self::scenarios()['notfound'], $sinks, ['active' => false]);
+                $body = $make();
+                [$err, $_explain] = self::drive($sdk, $watcher, $target, [], $sinks, ['$body' => $body]);
+                if (is_resource($body)) {
+                    fclose($body);
+                }
+                $this->assertNotNull($err, $carrier . ': the 404 scenario must throw');
+
+                $leaked = 0;
+                foreach ($sinks as $s) {
+                    if (0 < count(self::content_leaks($s['text']))) {
+                        $leaked++;
+                    }
+                }
+                $this->assertGreaterThan(0, $leaked,
+                    $carrier . ': with clean off, nothing showed the bytes: the sweep is blind');
+            }
+        } finally {
+            unlink($path);
+        }
+    }
+
+    public function test_no_response_of_bytes_leaves_the_sdk_in_any_form(): void
+    {
+        $this->with_trace_args(fn () => $this->response_sweep());
+    }
+
+    private function response_sweep(): void
+    {
+        $target = self::usable_op();
+        if (null === $target) {
+            $this->markTestSkipped('no operation of this SDK completes against a plain 200; nothing to sweep');
+        }
+
+        $sinks = new \ArrayObject();
+        $errors = [];
+
+        foreach ([200, 404, 500] as $status) {
+            foreach (self::VARIANTS as $vname => $ctrl) {
+                $respond = fn (string $_url, array $_fetchdef): array =>
+                    [self::unread_response($status, 'audio/wav'), null];
+                [$sdk, $watcher] = self::make_sdk($respond, $sinks);
+                [$err, $_explain] = self::drive($sdk, $watcher, $target, $ctrl, $sinks);
+                if (null !== $err) {
+                    $errors[$status . '/' . $vname] = $err;
+                }
+                foreach (self::surfaces('sdk', $sdk) as $s) {
+                    $sinks[] = $s;
+                }
+            }
+        }
+
+        $leaked = [];
+        foreach ($sinks as $s) {
+            $found = self::content_leaks($s['text'], self::RESPONSE);
+            if (0 < count($found)) {
+                $leaked[] = $s['name'] . ' [' . implode(', ', $found) . ']';
+            }
+        }
+
+        // The one line the generator's compile lane reads.
+        fwrite(STDERR, sprintf("clean: response swept %d surface(s), %d leak(s)\n",
+            count($sinks), count($leaked)));
+
+        $this->assertSame(0, count($leaked),
+            'a response of bytes leaked through: ' . implode('; ', array_unique($leaked)));
+
+        // The failure still names what it could not read.
+        $failed = $errors['200/throw'] ?? null;
+        $this->assertInstanceOf(JoplinError::class, $failed, 'a response of bytes must fail the operation');
+        $this->assertSame('response_content_type', $failed->sdk_code);
+        $this->assertStringContainsString('audio/wav', $failed->getMessage());
+    }
+
+    public function test_the_sweep_can_see_a_response_clean_switched_off_shows_the_bytes(): void
+    {
+        $this->without_trace_args(fn () => $this->response_control());
+    }
+
+    private function response_control(): void
+    {
+        $target = self::usable_op();
+        if (null === $target) {
+            $this->markTestSkipped('no operation of this SDK completes against a plain 200; nothing to sweep');
+        }
+
+        $sinks = new \ArrayObject();
+        $respond = fn (string $_url, array $_fetchdef): array =>
+            [self::unread_response(200, 'audio/wav'), null];
+        [$sdk, $watcher] = self::make_sdk($respond, $sinks, ['active' => false]);
+        [$err, $_explain] = self::drive($sdk, $watcher, $target, [], $sinks);
+        $this->assertNotNull($err, 'a response of bytes must fail the operation');
+
+        $leaked = 0;
+        foreach ($sinks as $s) {
+            if (0 < count(self::content_leaks($s['text'], self::RESPONSE))) {
+                $leaked++;
+            }
+        }
+        $this->assertGreaterThan(0, $leaked, 'with clean off, nothing showed the response: the sweep is blind');
     }
 }

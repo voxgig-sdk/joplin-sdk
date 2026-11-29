@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, safeVarName, exampleVarName } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, safeVarName, exampleVarName, matchExampleItems, requiredItems, litString, requestExampleItems, sendsId, fact, seriesList, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -12,6 +12,7 @@ import { rbListArgs } from './utility_rb'
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   const { target, ctx$: { model } } = props
+  let step = 0
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
 
@@ -28,11 +29,20 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const ctor = isAuthActive(model)
-    ? `${model.const.Name}SDK.new({\n  "apikey" => ENV["${envName(model)}_APIKEY"],\n})`
-    : `${model.const.Name}SDK.new`
+  // The constructor refuses a templated URL it has no value for, so the quick
+  // start passes each variable the URL uses with no default.
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const ctorFields = [
+    ...(isAuthActive(model) ? [`"apikey" => ENV["${envName(model)}_APIKEY"],`] : []),
+    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" => ENV["${envName(model)}_SECRET"],`] : []),
+    ...(0 === svars.length ? [] : [`"server" => {` +
+      svars.map((v: any) => `\n    "${v.name}" => "<${v.name}>",`).join('') + `\n  },`]),
+  ]
+  const ctor = 0 === ctorFields.length
+    ? `${model.const.Name}SDK.new`
+    : `${model.const.Name}SDK.new({${ctorFields.map((f: string) => '\n  ' + f).join('')}\n})`
 
-  Content(`### 1. Create a client
+  Content(`### ${++step}. Create a client
 
 \`\`\`ruby
 require_relative "${model.const.Name}_sdk"
@@ -63,7 +73,7 @@ client = ${ctor}
       if ('BOOLEAN' === k) return 'true'
       if ('ARRAY' === k) return '[]'
       if ('OBJECT' === k) return '{}'
-      return `"${placeholder}"`
+      return litString('rb', placeholder)
     }
 
     // Model-driven display field: the entity's first non-id string field
@@ -79,13 +89,13 @@ client = ${ctor}
     const itemPrint = [idCol, dispCol].filter(Boolean).join(' ') || '#{record}'
 
     if (opnames.includes('list')) {
-      Content(`### 2. List ${eName.toLowerCase()} records
+      Content(`### ${++step}. List ${eName.toLowerCase()} records
 
 \`\`\`ruby
 begin
   # list returns an Array of ${eName} entities, one per record; data_get reads the record.
-  ${eVar}s = client.${eName}.list${rbListArgs(exampleEntity)}
-  ${eVar}s.each do |item|
+  ${entityListVar(eVar, 'rb')} = client.${eName}.list${rbListArgs(exampleEntity)}
+  ${entityListVar(eVar, 'rb')}.each do |item|
     record = item.data_get
     puts "${itemPrint}"
   end
@@ -106,18 +116,17 @@ end
       // the runtime resolves path params from, so the example always works.
       // Parent keys (e.g. page_id) first, the entity's own id last.
       const neIdF = entityIdField(nestedEntity)
-      const neRequired = opRequestShape(nestedEntity, 'load').items
-        .filter((it: any) => !it.optional)
+      const neRequired = requiredItems(nestedEntity, 'load')
         .sort((a: any, b: any) =>
           (a.name === neIdF ? 1 : 0) - (b.name === neIdF ? 1 : 0))
       const parentItem = neRequired.find((it: any) => it.name !== neIdF) as any
       const parentParam = parentItem && parentItem.name
       const parentName = parentParam ? parentParam.replace(/_id$/, '') : 'its parent'
       const neMatch = neRequired.map((it: any) =>
-        `"${it.name}" => ${rbLit(it.type,
+        `${litString('rb', it.name)} => ${rbLit(it.type,
           it.name === neIdF ? 'example_id' : 'example_' + it.name)}`)
 
-      Content(`### 3. Load ${neArticle} ${neName.toLowerCase()}
+      Content(`### ${++step}. Load ${neArticle} ${neName.toLowerCase()}
 
 ${neName} is nested under ${parentName}, so provide the \`${parentParam}\`.
 
@@ -134,17 +143,16 @@ end
 `)
     }
     else if (opnames.includes('load')) {
-      const loadRequired = opRequestShape(exampleEntity, 'load').items
-        .filter((it: any) => !it.optional || it.name === idF)
+      const loadRequired = matchExampleItems(exampleEntity, 'load', idF)
         .sort((a: any, b: any) =>
           (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
       const loadArg = 0 < loadRequired.length
         ? `{ ${loadRequired.map((it: any) =>
-          `"${it.name}" => ${rbLit(it.type,
+          `${litString('rb', it.name)} => ${rbLit(it.type,
             it.name === idF ? 'example_id' : 'example_' + it.name)}`).join(', ')} }`
         : ''
 
-      Content(`### 3. Load ${article} ${eName.toLowerCase()}
+      Content(`### ${++step}. Load ${article} ${eName.toLowerCase()}
 
 \`\`\`ruby
 begin
@@ -160,15 +168,15 @@ end
     }
 
     const examplePairs = (opname: string): string[] => {
-      const items = opRequestShape(exampleEntity, opname).items
-        .filter((it: any) => (it.name !== idF && it.name !== 'id') ||
+      const items = requestExampleItems(exampleEntity, opname)
+        .filter((it: any) => (it.name !== idF && (it.name !== 'id' || !it.optional)) ||
           ('create' === opname && !it.optional))
       const required = items.filter((it: any) => !it.optional)
       const optional = items.filter((it: any) => it.optional)
       const chosen = 'create' === opname
         ? (required.length ? required : items.slice(0, 2))
         : required.concat(optional).slice(0, Math.max(2, required.length))
-      return chosen.map((it: any) => `"${it.name}" => ${rbLit(it.type, 'example_' + it.name)}`)
+      return chosen.map((it: any) => `${litString('rb', it.name)} => ${rbLit(it.type, 'example_' + it.name)}`)
     }
 
     const idParamType = (opname: string): any => {
@@ -176,12 +184,13 @@ end
       return it && it.type
     }
     const idValueFor = (opname: string): string => (null != dataIdF && opnames.includes('create'))
-      ? `created.data_get["${dataIdF}"]`
+      ? `created.data_get[${litString('rb', dataIdF)}]`
       : rbLit(idParamType(opname), 'example_id')
 
     if (opnames.includes('create') || opnames.includes('update') || opnames.includes('patch') ||
       opnames.includes('remove')) {
-      Content(`### 4. Create, update, and remove
+      Content(`### ${++step}. ${seriesList(['create', 'update', 'patch', 'remove']
+        .filter((o: string) => opnames.includes(o))).replace(/^./, (c: string) => c.toUpperCase())}
 
 \`\`\`ruby
 `)
@@ -192,28 +201,27 @@ created = client.${eName}.create({ ${examplePairs('create').join(', ')} })
 `)
       }
       if (opnames.includes('update')) {
-        const updatePairs = (idF ? [`"${idF}" => ${idValueFor('update')}`] : []).concat(examplePairs('update'))
+        const updatePairs = (sendsId(exampleEntity, 'update', idF) ? [`${litString('rb', idF)} => ${idValueFor('update')}`] : []).concat(examplePairs('update'))
         const fromCreated = null != dataIdF && opnames.includes('create')
-        Content(`# Update${fromCreated ? ` — index the record via data_get (created.data_get["${dataIdF}"]).` : ''}
+        Content(`# Update${fromCreated ? ` — index the record via data_get (created.data_get[${litString('rb', dataIdF)}]).` : ''}
 client.${eName}.update({ ${updatePairs.join(', ')} })
 
 `)
       }
       if (opnames.includes('patch')) {
-        const patchPairs = (idF ? [`"${idF}" => ${idValueFor('patch')}`] : []).concat(examplePairs('patch'))
+        const patchPairs = (sendsId(exampleEntity, 'patch', idF) ? [`${litString('rb', idF)} => ${idValueFor('patch')}`] : []).concat(examplePairs('patch'))
         Content(`# Patch — sends only the fields given
 client.${eName}.patch({ ${patchPairs.join(', ')} })
 
 `)
       }
       if (opnames.includes('remove')) {
-        const removePairs = opRequestShape(exampleEntity, 'remove').items
-          .filter((it: any) => !it.optional || it.name === idF)
+        const removePairs = matchExampleItems(exampleEntity, 'remove', idF)
           .sort((a: any, b: any) =>
             (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
           .map((it: any) => it.name === idF
-            ? `"${it.name}" => ${idValueFor('remove')}`
-            : `"${it.name}" => ${rbLit(it.type, 'example_' + it.name)}`)
+            ? `${litString('rb', it.name)} => ${idValueFor('remove')}`
+            : `${litString('rb', it.name)} => ${rbLit(it.type, 'example_' + it.name)}`)
         Content(`# Remove
 client.${eName}.remove(${removePairs.length ? `{ ${removePairs.join(', ')} }` : ''})
 `)

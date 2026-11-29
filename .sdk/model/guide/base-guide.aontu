@@ -13,6 +13,7 @@ guide: {
       op: create: method: *POST
       op: list: method: *GET
       op: list: transform: res: *("`body.items`")|top
+      op: list: transform: page: more: *("`body.has_more`")|top
     }
     path: "/folders/{id}": {
       op: load: method: *GET
@@ -23,6 +24,7 @@ guide: {
       action: "note": {}
       op: list: method: *GET
       op: list: transform: res: *("`body.items`")|top
+      op: list: transform: page: more: *("`body.has_more`")|top
     }
   }
 
@@ -31,6 +33,7 @@ guide: {
       op: create: method: *POST
       op: list: method: *GET
       op: list: transform: res: *("`body.items`")|top
+      op: list: transform: page: more: *("`body.has_more`")|top
     }
     path: "/notes/{id}": {
       op: load: method: *GET
@@ -41,6 +44,7 @@ guide: {
       action: "tag": {}
       op: list: method: *GET
       op: list: transform: res: *("`body.items`")|top
+      op: list: transform: page: more: *("`body.has_more`")|top
     }
   }
 
@@ -49,6 +53,7 @@ guide: {
       op: create: method: *POST
       op: list: method: *GET
       op: list: transform: res: *("`body.items`")|top
+      op: list: transform: page: more: *("`body.has_more`")|top
     }
     path: "/tags/{id}": {
       op: load: method: *GET
@@ -59,6 +64,7 @@ guide: {
       action: "note": {}
       op: list: method: *GET
       op: list: transform: res: *("`body.items`")|top
+      op: list: transform: page: more: *("`body.has_more`")|top
     }
   }
 

@@ -75,7 +75,7 @@ func runOp(client *sdk.JoplinSDK, op string, query *eng.Value, entityAtom eng.Va
 
 // entityFor dispatches on the lowercase entity name. The generator
 // emits one `case "<name>":` per entity defined in the SDK model.
-func entityFor(client *sdk.JoplinSDK, name string) (sdk.JoplinEntity, error) {
+func entityFor(client *sdk.JoplinSDK, name string) (sdk.JoplinEntityBase, error) {
 	switch strings.ToLower(name) {
 	case "folder":
 		return client.Folder(nil), nil

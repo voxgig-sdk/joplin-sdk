@@ -9,14 +9,14 @@ The API is exposed as capitalised, semantic **Entities** — e.g.
 instead of raw URL paths and query parameters. This keeps the surface
 predictable and low-friction for both humans and AI agents.
 
-> Also generated from this model: `c`, `go`, `go-cli`, `go-mcp`, `lua`, `php`, `py`, `rb` — see
+> Other languages, the CLI, and MCP server live alongside this one — see
 > the [top-level README](../README.md).
 
 
 ## Install
 This package is not yet published to npm. Install it from the GitHub
-release tag (`ts/vX.Y.Z`, see [Tags](https://github.com/voxgig-sdk/joplin-sdk/tags)), or from a
-clone, which carries the compiled `dist/`:
+release tag (`vX.Y.Z`, see [Tags](https://github.com/voxgig-sdk/joplin-sdk/tags)), or from a clone, which carries
+the compiled `dist/`:
 
 ```bash
 git clone https://github.com/voxgig-sdk/joplin-sdk
@@ -24,10 +24,31 @@ npm install ./joplin-sdk/ts
 ```
 
 
+### On Windows
+
+The Makefile's `publish` recipe runs Unix shell commands: on Windows, run
+it from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Joplin Data API SDK for TypeScript to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/joplin-sdk/tags. Its test client is `JoplinSDK.test()`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client with my API key.
+```
+
+
 ## Tutorial: your first API call
 
-This tutorial walks through creating a client, listing entities, and
-loading a specific record. The client sends the API key as the `token` query parameter.
+This tutorial walks through creating a client, listing entities, and loading a specific record. The client sends the API key as the `token` query parameter.
 
 ### 1. Create a client
 
@@ -46,9 +67,9 @@ resolves to entities, not raw records. Iterate them directly, and call
 `.data()` on one for the record it holds:
 
 ```ts
-const folders = await client.Folder().list()
+const folderList = await client.Folder().list()
 
-for (const folder of folders) {
+for (const folder of folderList) {
   console.log(folder.data())
 }
 ```
@@ -167,8 +188,8 @@ Entity operations reject on failure, so wrap them in `try` / `catch`:
 
 ```ts
 try {
-  const folders = await client.Folder().list()
-  console.log(folders.map((item) => item.data()))
+  const folderList = await client.Folder().list()
+  console.log(folderList.map((item) => item.data()))
 } catch (err) {
   console.error('list failed:', err)
 }
@@ -180,7 +201,7 @@ result envelope. Branch on `ok`; on failure `status` holds the HTTP status
 
 ```ts
 const result = await client.direct({
-  path: '/api/resource/{id}',
+  path: '/folders/{id}',
   method: 'GET',
   params: { id: 'example_id' },
 })
@@ -199,7 +220,7 @@ For endpoints not covered by entity methods:
 
 ```ts
 const result = await client.direct({
-  path: '/api/resource/{id}',
+  path: '/folders/{id}',
   method: 'GET',
   params: { id: 'example' },
 })
@@ -214,8 +235,8 @@ if (result.ok) {
 
 ```ts
 const fetchdef = await client.prepare({
-  path: '/api/resource/{id}',
-  method: 'DELETE',
+  path: '/folders/{id}',
+  method: 'GET',
   params: { id: 'example' },
 })
 
@@ -232,9 +253,9 @@ Create a mock client for unit testing — no server required:
 ```ts
 const client = JoplinSDK.test()
 
-const folders = await client.Folder().list()
-// folders is an array of Folder entities, one per mock record
-console.log(folders.map((folder) => folder.data()))
+const folderList = await client.Folder().list()
+// folderList is an array of Folder entities, one per mock record
+console.log(folderList.map((folder) => folder.data()))
 ```
 
 You can also use the instance method:
@@ -261,22 +282,27 @@ console.log(data.id)
 
 ### Add custom middleware
 
-Pass features via the `extend` option:
+Pass features via the `extend` option. A feature is an object with a
+`name`, an `init` method, and a method named after each pipeline stage it
+hooks. It is installed, and its hooks fire, only while it is active:
+`feature.<name>.active` decides, and where the options do not set it, the
+object's own `active` flag does:
 
 ```ts
 const logger = {
-  hooks: {
-    PreRequest: (ctx: any) => {
-      console.log('Requesting:', ctx.spec.method, ctx.spec.path)
-    },
-    PreResponse: (ctx: any) => {
-      console.log('Status:', ctx.out.request?.status)
-    },
+  name: 'logger',
+  init() {},
+  PreRequest(ctx: any) {
+    console.log('Requesting:', ctx.spec.method, ctx.spec.path)
+  },
+  PreResponse(ctx: any) {
+    console.log('Status:', ctx.out.request?.status)
   },
 }
 
 const client = new JoplinSDK({
   apikey: '...',
+  feature: { logger: { active: true } },
   extend: [logger],
 })
 ```
@@ -289,6 +315,10 @@ Create a `.env.local` file at the project root:
 JOPLIN_TEST_LIVE=TRUE
 JOPLIN_APIKEY=<your-key>
 ```
+
+Each entity's tests also read `JOPLIN_TEST_<ENTITY>_ENTID`, with the
+entity's name in capitals: a JSON object of the ids of existing records, for
+the tests that do not create their own.
 
 Then run:
 
@@ -325,8 +355,11 @@ new JoplinSDK(options?: {
 | `base` | `string` | Base URL of the API server. |
 | `prefix` | `string` | URL path prefix prepended to all requests. |
 | `suffix` | `string` | URL path suffix appended to all requests. |
-| `feature` | `object` | Feature activation flags (e.g. `{ test: { active: true } }`). |
+| `headers` | `object` | Headers sent with every request. |
+| `feature` | `object` | Feature activation flags. |
 | `extend` | `Feature[]` | Additional feature instances to load. |
+| `system` | `object` | System overrides, such as a custom fetch function. |
+| `tls` | `object` | Trust for the transport's TLS: `fingerprint`, the server certificate's SHA-256, bare or colon-paired, or `ca`, a PEM trusted as the authority. Verification stays on. |
 
 #### Methods
 
@@ -423,7 +456,7 @@ The `prepare()` method returns:
 | `user_created_time` | When the folder was created. |
 | `user_updated_time` | When the folder was last updated. |
 
-Operations: create, list, load, remove, update.
+Operations: list, load, create, update, remove.
 
 API path: `/folders`
 
@@ -450,7 +483,7 @@ API path: `/folders`
 | `user_created_time` | When the note was created. |
 | `user_updated_time` | When the note was last updated. |
 
-Operations: create, list, load, remove, update.
+Operations: list, load, create, update, remove.
 
 API path: `/notes`
 
@@ -465,7 +498,7 @@ API path: `/notes`
 | `user_created_time` | When the tag was created. |
 | `user_updated_time` | When the tag was last updated. |
 
-Operations: create, list, load, remove, update.
+Operations: list, load, create, update, remove.
 
 API path: `/tags`
 
@@ -482,11 +515,11 @@ Create an instance: `const folder = client.Folder()`
 
 | Method | Description |
 | --- | --- |
-| `create(data)` | Create a new entity with the given data. |
 | `list(match)` | List entities matching the criteria. |
 | `load(match)` | Load a single entity by match criteria. |
-| `remove(match)` | Remove the matching entity. |
+| `create(data)` | Create a new entity with the given data. |
 | `update(data)` | Update an existing entity. |
+| `remove(match)` | Remove the matching entity. |
 
 #### Fields
 
@@ -510,7 +543,7 @@ const folder = await client.Folder().load({ id: 'folder_id' })
 #### Example: List
 
 ```ts
-const folders = await client.Folder().list()
+const folderList = await client.Folder().list()
 ```
 
 #### Example: Create
@@ -529,11 +562,11 @@ Create an instance: `const note = client.Note()`
 
 | Method | Description |
 | --- | --- |
-| `create(data)` | Create a new entity with the given data. |
 | `list(match)` | List entities matching the criteria. |
 | `load(match)` | Load a single entity by match criteria. |
-| `remove(match)` | Remove the matching entity. |
+| `create(data)` | Create a new entity with the given data. |
 | `update(data)` | Update an existing entity. |
+| `remove(match)` | Remove the matching entity. |
 
 #### Fields
 
@@ -567,7 +600,7 @@ const note = await client.Note().load({ id: 'note_id' })
 #### Example: List
 
 ```ts
-const notes = await client.Note().list()
+const noteList = await client.Note().list()
 ```
 
 #### Example: Create
@@ -586,11 +619,11 @@ Create an instance: `const tag = client.Tag()`
 
 | Method | Description |
 | --- | --- |
-| `create(data)` | Create a new entity with the given data. |
 | `list(match)` | List entities matching the criteria. |
 | `load(match)` | Load a single entity by match criteria. |
-| `remove(match)` | Remove the matching entity. |
+| `create(data)` | Create a new entity with the given data. |
 | `update(data)` | Update an existing entity. |
+| `remove(match)` | Remove the matching entity. |
 
 #### Fields
 
@@ -612,7 +645,7 @@ const tag = await client.Tag().load({ id: 'tag_id' })
 #### Example: List
 
 ```ts
-const tags = await client.Tag().list()
+const tagList = await client.Tag().list()
 ```
 
 #### Example: Create
@@ -624,12 +657,11 @@ const tag = await client.Tag().create({
 
 ## Features
 
-This SDK ships 9 optional features. Each is **inactive until you
-switch it on**, so an SDK you have not configured behaves exactly as if none of
-them existed — no retries, no cache, no logging, no measurable overhead.
+This SDK ships 9 optional features.
+Each is **inactive until you switch it on**, so an SDK you have not
+configured behaves exactly as if none of them existed, with no measurable overhead.
 
-Activate a feature by name in the client options, alongside the options shown
-above:
+Activate a feature by name in the `feature` client option:
 
 | Feature | What it does |
 |---|---|
@@ -658,6 +690,11 @@ Debug capture.
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
 
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
+
 Set `feature.debug.active` to enable it, then override any of the options above.
 
 ### idempotency
@@ -671,6 +708,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -680,6 +721,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -694,8 +740,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -706,8 +758,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -727,6 +784,11 @@ Retry.
 | `minDelay` | `50` |
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
+
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
 
 Set `feature.retry.active` to enable it, then override any of the options above.
 
@@ -763,6 +825,11 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `entity` | map |
+| `net` | map |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -773,6 +840,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -796,16 +869,12 @@ feature hook before executing:
 PrePoint → PreSpec → PreRequest → PreResponse → PreResult → PreDone
 ```
 
-- **PrePoint**: Resolves which API endpoint to call based on the
-  operation name and entity configuration.
-- **PreSpec**: Builds the HTTP spec — URL, method, headers, body —
-  from the resolved point and the caller's parameters.
-- **PreRequest**: Sends the HTTP request. Features can intercept here
-  to replace the transport (as TestFeature does with mocks).
+- **PrePoint**: Resolves which API endpoint to call based on the operation name and entity configuration.
+- **PreSpec**: Builds the HTTP spec — URL, method, headers, body — from the resolved point and the caller's parameters.
+- **PreRequest**: Sends the HTTP request. Features can intercept here to replace the transport.
 - **PreResponse**: Parses the raw HTTP response.
 - **PreResult**: Extracts the business data from the parsed response.
-- **PreDone**: Final stage before returning to the caller. Entity
-  state (match, data) is updated here.
+- **PreDone**: Final stage before returning to the caller. Entity state (match, data) is updated here.
 
 If any stage errors, the pipeline short-circuits and the error surfaces
 to the caller — see [Error handling](#error-handling) for how that looks
@@ -814,8 +883,11 @@ in this language.
 ### Features and hooks
 
 Features are the extension mechanism. A feature is an object with a
-`hooks` map. Each hook key is a pipeline stage name, and the value is
-a function that receives the context.
+`name`, an `init` method, and a method named after each pipeline stage
+it hooks; each method receives the context. A feature passed in `extend`
+is installed, and its hooks fire, only while it is active:
+`feature.<name>.active` decides, and where the options do not set it, the
+feature's own `active` flag does.
 
 The SDK ships with built-in features:
 
@@ -839,7 +911,7 @@ joplin/
 ├── src/
 │   ├── JoplinSDK.ts        # Main SDK class
 │   ├── entity/             # Entity implementations
-│   ├── feature/            # Built-in features (Base, Test, Log)
+│   ├── feature/            # Feature implementations
 │   └── utility/            # Utility functions
 ├── test/                   # Test suites
 └── dist/                   # Compiled output
@@ -871,7 +943,8 @@ but no stored state.
 ### Direct vs entity access
 
 The entity interface handles URL construction, parameter placement,
-and response parsing automatically. Use it for standard CRUD operations.
+and response parsing automatically. Use it for the operations each
+entity declares.
 
 The `direct` method gives full control over the HTTP request. Use it
 for non-standard endpoints, bulk operations, or any path not modelled

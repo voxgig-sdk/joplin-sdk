@@ -10,11 +10,12 @@ import {
   Content,
   entityCollection,
   targetFeatures,
-  isAuthSuppressed,
-  isHttpBasicAuth,
-  resolveAuthIn,
-  resolveAuthName,
+  fact,
 } from '@voxgig/sdkgen'
+
+import {
+  KIT,
+} from '@voxgig/apidef'
 
 
 import { cIdent, cVarName } from './utility_c'
@@ -30,19 +31,21 @@ const DIAGNOSTIC = ['log', 'debug', 'audit', 'telemetry', 'cost', 'metrics', 'cl
 // operation candidates the ts sweep finds by reflection are enumerated here
 // at generation time, each with the path parameters its config points
 // declare; the sweep still DRIVES them to find the first that completes.
+// A second sweep does the same for a body of bytes.
 const TestClean = cmp(function TestClean(props: any) {
   const { model } = props.ctx$
+  const authFact = fact(model.main[KIT], 'auth')
   const { target } = props
 
   const Name = model.const.Name
   const ident = cIdent(model)
 
   const auth = {
-    suppressed: isAuthSuppressed(model),
-    where: resolveAuthIn(model),
-    name: 'header' === resolveAuthIn(model)
-      ? resolveAuthName(model).toLowerCase() : resolveAuthName(model),
-    basic: isHttpBasicAuth(model),
+    suppressed: authFact.suppressed,
+    where: authFact.in,
+    name: 'header' === authFact.in
+      ? authFact.name.toLowerCase() : authFact.name,
+    basic: authFact.basic,
   }
 
   const features = Object.keys(targetFeatures(model, target))
@@ -132,8 +135,9 @@ function render(spec: {
   const table = candidates.map((c) => `  { "${c.name}", ${c.fn}, ${c.fn}_stream, { ${
     c.params.map((p) => '"' + cstr(p) + '", ').join('')}NULL } },`).join('\n')
 
-  return `// Generated canary sweep (see TestClean_c): no credential leaves the SDK
-// in any form, and the sweep can see one when clean is switched off.
+  return `// Generated canary sweep (see TestClean_c): no credential and no body of
+// bytes leaves the SDK in any form, and the sweep can see either when clean
+// is switched off.
 
 #include "ctest.h"
 
@@ -158,6 +162,13 @@ static const char* CANARY_HEADER = "CANARY-HEADER-z1x4c7v0b3";
 static const char* CANARY_VALUE = "CANARY-VALUE-n5m8b2v9c4";
 
 static const char* MASK = "[redacted]";
+
+// The marker a body of bytes carries.
+static const char* CONTENT = "CANARY-CONTENT-b7n3v9x1c5";
+
+// The marker a response of bytes carries, as the default transport hands
+// such a body on: read into text, and marked unreadable.
+static const char* RESPONSE = "CANARY-RESPONSE-k2m8q4w6z0";
 
 // The sweep's own encoders: a leak of an encoded form must not hide behind
 // the SDK's encoder.
@@ -210,6 +221,36 @@ static void build_forms(void) {
   char pair[256];
   snprintf(pair, sizeof(pair), "%s:%s", CANARY_APIKEY, CANARY_SECRET);
   FORMS[NFORMS++] = b64(pair);
+}
+
+// A marker as bytes are copied: a list of byte values, hex, base64.
+typedef struct {
+  const char* text;
+  char values[128];
+  char hex[64];
+  char hex_upper[64];
+  char* b64;
+} Marker;
+
+static Marker CONTENT_FORMS;
+static Marker RESPONSE_FORMS;
+
+static void build_marker(Marker* m, const char* text) {
+  size_t n = strlen(text);
+  size_t v = 0;
+  m->text = text;
+  for (size_t i = 0; i < n; i++) {
+    unsigned int c = (unsigned char)text[i];
+    v += (size_t)sprintf(m->values + v, i ? ",%u" : "%u", c);
+    sprintf(m->hex + 2 * i, "%02x", c);
+    sprintf(m->hex_upper + 2 * i, "%02X", c);
+  }
+  m->b64 = b64(text);
+}
+
+static void build_content_forms(void) {
+  build_marker(&CONTENT_FORMS, CONTENT);
+  build_marker(&RESPONSE_FORMS, RESPONSE);
 }
 
 typedef struct {
@@ -339,7 +380,8 @@ static const FeatureVT STREAMOK_VT = {
   streamok_name, capture_active, capture_add_options, capture_init, streamok_hook, NULL,
 };
 
-enum { SC_OK = 0, SC_NOTFOUND, SC_SERVER, SC_TRANSPORT, SC_NOTJSON, SC_COUNT };
+// SC_BYTES plus a status answers with that status and a body of bytes.
+enum { SC_OK = 0, SC_NOTFOUND, SC_SERVER, SC_TRANSPORT, SC_NOTJSON, SC_COUNT, SC_BYTES = 1000 };
 static const char* SC_NAMES[] = { "ok", "notfound", "server", "transport", "notjson" };
 
 static voxgig_value* response(int status, voxgig_value* data, const char* hk, const char* hv) {
@@ -353,7 +395,19 @@ static voxgig_value* response(int status, voxgig_value* data, const char* hk, co
     "json", json_thunk(data));
 }
 
+// A response of bytes under the type it declares.
+static voxgig_value* bytes_response(int status, const char* type) {
+  return cmap(6,
+    "status", v_num((double)status),
+    "statusText", v_str(status < 400 ? "OK" : "ERR"),
+    "headers", cmap(1, "content-type", v_str(type)),
+    "body", v_str(RESPONSE),
+    "json", json_thunk(v_undef()),
+    "unreadable", v_bool(true));
+}
+
 static voxgig_value* respond(int sc, const char* url) {
+  if (SC_BYTES <= sc) return bytes_response(sc - SC_BYTES, "audio/wav");
   switch (sc) {
     case SC_OK:
       return response(200, cmap(2, "id", v_str("i1"), "name", v_str("n1")),
@@ -377,6 +431,10 @@ static voxgig_value* respond(int sc, const char* url) {
   }
 }
 
+// The body the transport was last handed: where the bytes are meant to
+// arrive, whole.
+static voxgig_value* SENT = NULL;
+
 // The transport seam: system.fetch is called with [url, fetchdef].
 static voxgig_value* transport_fn(void* ud, voxgig_value* args) {
   int sc = (int)(intptr_t)ud;
@@ -384,6 +442,9 @@ static voxgig_value* transport_fn(void* ud, voxgig_value* args) {
   if (voxgig_is_list(args) && 0 < voxgig_as_list(args)->len) {
     voxgig_value* u = voxgig_as_list(args)->items[0];
     if (voxgig_is_string(u)) url = voxgig_as_string(u);
+  }
+  if (voxgig_is_list(args) && 1 < voxgig_as_list(args)->len) {
+    SENT = getp(voxgig_as_list(args)->items[1], "body");
   }
   return respond(sc, url);
 }
@@ -426,7 +487,7 @@ static ${Name}SDK* make_sdk_with(int sc, voxgig_value* cleanopts, Feature* extra
     "feature", feature,
     "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)sc)));
   if (auth) setp(opts, "auth", auth);
-  ${Name}SDK* sdk = ${ident}_sdk_new(offline(opts));
+  ${Name}SDK* sdk = ${ident}_sdk_new(offline(opts), NULL);
 
   // C options are pure data, so the extension feature is added after
   // construction (the \`extend\` option of the ts client).
@@ -466,7 +527,7 @@ typedef struct {
 static bool usable_op(Target* target) {
   ${Name}SDK* plain = ${ident}_sdk_new(offline(cmap(2,
     "apikey", v_str(CANARY_APIKEY),
-    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)SC_OK)))));
+    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)SC_OK)))), NULL);
   for (size_t i = 0; CANDIDATES[i].name; i++) {
     voxgig_value* filled = v_map();
     for (size_t p = 0; CANDIDATES[i].params[p]; p++) {
@@ -487,12 +548,53 @@ static bool usable_op(Target* target) {
   return false;
 }
 
-static PNError* drive(${Name}SDK* sdk, Target* target, voxgig_value* ctrl) {
+// The first operation with a point that sends a raw body the model marks
+// binary, with every path parameter of that point filled in, and the media
+// type the point declares.
+static bool binary_op(Target* target, const char** media) {
+  ${Name}SDK* plain = ${ident}_sdk_new(offline(cmap(1, "apikey", v_str(CANARY_APIKEY))), NULL);
+  voxgig_value* entities = getp(sdk_get_root_ctx(plain)->config, "entity");
+  for (size_t i = 0; CANDIDATES[i].name; i++) {
+    const char* dot = strchr(CANDIDATES[i].name, '.');
+    if (!dot) continue;
+    char entity[256];
+    snprintf(entity, sizeof(entity), "%.*s", (int)(dot - CANDIDATES[i].name), CANDIDATES[i].name);
+    voxgig_value* points = getp(getp(getp(getp(entities, entity), "op"), dot + 1), "points");
+    if (!v_is_list(points)) continue;
+    voxgig_list* pl = voxgig_as_list(points);
+    for (size_t p = 0; p < pl->len; p++) {
+      voxgig_value* body = getp(pl->items[p], "body");
+      bool binary = false;
+      if (!v_str_eq(getp(body, "kind"), "raw") || !get_bool(body, "binary", &binary) || !binary) {
+        continue;
+      }
+      voxgig_value* mtch = v_map();
+      voxgig_value* params = getp(getp(pl->items[p], "args"), "params");
+      for (size_t a = 0; v_is_list(params) && a < voxgig_as_list(params)->len; a++) {
+        const char* pname = get_str(voxgig_as_list(params)->items[a], "name");
+        if (pname) setp(mtch, pname, v_str("p1"));
+      }
+      voxgig_value* action = getp(getp(pl->items[p], "select"), "$action");
+      if (!v_is_noval(action) && !v_is_null(action)) setp(mtch, "$action", action);
+      target->fn = CANDIDATES[i].fn;
+      target->stream = CANDIDATES[i].stream;
+      target->mtch = mtch;
+      *media = get_str(body, "media");
+      return true;
+    }
+  }
+  return false;
+}
+
+// With a raw body beside the match, when one is given.
+static PNError* drive_with(${Name}SDK* sdk, Target* target, voxgig_value* ctrl, voxgig_value* body) {
   // A caller may keep the record it passed rather than read ctrl.explain.
   voxgig_value* held = ctrl ? getp(ctrl, "explain") : NULL;
   voxgig_value* out = NULL;
   voxgig_value* match = NULL;
-  PNError* err = target->fn(sdk, voxgig_clone(target->mtch), ctrl, &out, &match);
+  voxgig_value* args = voxgig_clone(target->mtch);
+  if (body) setp(args, "$body", body);
+  PNError* err = target->fn(sdk, args, ctrl, &out, &match);
   if (err) {
     push_error("error", err);
   } else {
@@ -504,6 +606,10 @@ static PNError* drive(${Name}SDK* sdk, Target* target, voxgig_value* ctrl) {
   if (v_is_map(explain)) push_value("explain", explain);
   if (v_is_map(held) && held != explain) push_value("explain:held", held);
   return err;
+}
+
+static PNError* drive(${Name}SDK* sdk, Target* target, voxgig_value* ctrl) {
+  return drive_with(sdk, target, ctrl, NULL);
 }
 
 // Header maps keep the caller's spelling; the assertion should not care.
@@ -538,13 +644,177 @@ static bool ends_with(const char* s, const char* suffix) {
   return sl >= xl && 0 == strcmp(s + sl - xl, suffix);
 }
 
+// The forms bytes travel in once copied: the text, and with the whitespace
+// of a pretty print dropped, a list of byte values, hex, base64.
+static size_t content_leaks(const Marker* m, const char* text, char* found, size_t cap) {
+  char* flat = (char*)malloc(strlen(text) + 1);
+  size_t o = 0;
+  for (const char* p = text; *p; p++) {
+    if (!isspace((unsigned char)*p)) flat[o++] = *p;
+  }
+  flat[o] = '\\0';
+  const char* names[4] = { "text", "byte values", "hex", "base64" };
+  bool hit[4] = {
+    NULL != strstr(text, m->text),
+    NULL != strstr(flat, m->values),
+    NULL != strstr(flat, m->hex) || NULL != strstr(flat, m->hex_upper),
+    NULL != strstr(flat, m->b64),
+  };
+  free(flat);
+  size_t n = 0;
+  found[0] = '\\0';
+  for (int i = 0; i < 4; i++) {
+    if (!hit[i]) continue;
+    if (n) strncat(found, ", ", cap - strlen(found) - 1);
+    strncat(found, names[i], cap - strlen(found) - 1);
+    n++;
+  }
+  return n;
+}
+
+// The second sweep: a body of bytes through the outcomes that reach the
+// transport, every surface searched for the marker, then the control.
+static void content_sweep(Target* op, const char* media) {
+  size_t first = NSINKS;
+  size_t size = strlen(CONTENT);
+  voxgig_value* sent = NULL;
+  PNError* failed = NULL;
+  voxgig_value* explained = NULL;
+
+  for (int sc = 0; sc <= SC_TRANSPORT; sc++) {
+    for (int variant = 0; variant < 3; variant++) {
+      ${Name}SDK* sdk = make_sdk(sc, NULL, NULL);
+      voxgig_value* explain = v_map();
+      voxgig_value* ctrl = NULL;
+      if (1 == variant) ctrl = cmap(1, "explain", explain);
+      if (2 == variant) ctrl = cmap(2, "throw", v_bool(false), "explain", explain);
+      SENT = NULL;
+      PNError* err = drive_with(sdk, op, ctrl, voxgig_new_string_n(CONTENT, size));
+      if (SC_NOTFOUND == sc && 0 == variant) {
+        failed = err;
+        sent = SENT;
+      }
+      if (SC_OK == sc && 1 == variant) explained = explain;
+    }
+  }
+
+  size_t nleaks = 0;
+  char found[64];
+  for (size_t i = first; i < NSINKS; i++) {
+    if (content_leaks(&CONTENT_FORMS, SINKS[i].text, found, sizeof(found))) {
+      fprintf(stderr, "a body of bytes leaked through: %s [%s]\\n", SINKS[i].name, found);
+      nleaks++;
+    }
+  }
+
+  printf("clean: content swept %zu surface(s), %zu leak(s)\\n", NSINKS - first, nleaks);
+  CHECK(0 == nleaks, "a body of bytes leaked (see above)");
+
+  // The request itself is untouched: what the transport was handed is the body.
+  CHECK(voxgig_is_string(sent) && voxgig_string_len(sent) == size &&
+        0 == memcmp(voxgig_as_string(sent), CONTENT, size),
+        "the transport was handed something other than the body");
+
+  // The positive half: where the body was, what describes it now is.
+  voxgig_value* desc = cmap(2, "binary$", v_str("bytes"), "size", v_int((int64_t)size));
+  if (media) setp(desc, "type", v_str(media));
+  CHECK(failed != NULL, "the 404 scenario must throw");
+  CHECK(failed != NULL && v_eq(getp(failed->spec, "body"), desc),
+        "the thrown spec describes the body");
+  CHECK(explained != NULL && v_eq(getp(getp(explained, "spec"), "body"), desc),
+        "the explain record describes the body");
+
+  // The negative control: with clean switched off the bytes MUST show, or
+  // the sweep is blind.
+  size_t before = NSINKS;
+  PNError* rawerr = drive_with(make_sdk(SC_NOTFOUND, cmap(1, "active", v_bool(false)), NULL),
+                               op, NULL, voxgig_new_string_n(CONTENT, size));
+  CHECK(rawerr != NULL, "the 404 scenario must throw with clean off");
+  size_t shown = 0;
+  for (size_t i = before; i < NSINKS; i++) {
+    if (content_leaks(&CONTENT_FORMS, SINKS[i].text, found, sizeof(found))) shown++;
+  }
+  CHECK(0 < shown, "with clean off, nothing showed the bytes: the sweep is blind");
+}
+
+// Run whether or not the credential sweep found an operation to drive.
+static void sweep_content(void) {
+  Target binary;
+  const char* media = NULL;
+  if (binary_op(&binary, &media)) {
+    content_sweep(&binary, media);
+  } else {
+    printf("SKIP: no operation of this SDK sends a binary body; nothing to sweep\\n");
+  }
+}
+
+// What a hook that cleans the response body it holds is handed back.
+static voxgig_value* carried(const char* type, bool active) {
+  ${Name}SDK* sdk = ${ident}_sdk_new(offline(cmap(1, "clean", cmap(1, "active", v_bool(active)))), NULL);
+  CtxSpec cs;
+  memset(&cs, 0, sizeof(cs));
+  cs.response = response_new(bytes_response(200, type));
+  Context* ctx = make_context_util(cs, sdk_get_root_ctx(sdk));
+  return getp(clean_util(ctx, cmap(1, "body", v_str(RESPONSE))), "body");
+}
+
+// The third sweep: an operation answered with bytes, every surface searched
+// for the marker.
+static void response_sweep(Target* op) {
+  static const int STATUS[3] = { 200, 404, 500 };
+  size_t first = NSINKS;
+  PNError* failed = NULL;
+
+  for (int s = 0; s < 3; s++) {
+    for (int variant = 0; variant < 3; variant++) {
+      ${Name}SDK* sdk = make_sdk(SC_BYTES + STATUS[s], NULL, NULL);
+      voxgig_value* ctrl = NULL;
+      if (1 == variant) ctrl = cmap(1, "explain", v_map());
+      if (2 == variant) ctrl = cmap(2, "throw", v_bool(false), "explain", v_map());
+      PNError* err = drive(sdk, op, ctrl);
+      if (0 == s && 0 == variant) failed = err;
+    }
+  }
+
+  size_t nleaks = 0;
+  char found[64];
+  for (size_t i = first; i < NSINKS; i++) {
+    if (content_leaks(&RESPONSE_FORMS, SINKS[i].text, found, sizeof(found))) {
+      fprintf(stderr, "a response of bytes leaked through: %s [%s]\\n", SINKS[i].name, found);
+      nleaks++;
+    }
+  }
+
+  printf("clean: response swept %zu surface(s), %zu leak(s)\\n", NSINKS - first, nleaks);
+  CHECK(0 == nleaks, "a response of bytes leaked (see above)");
+
+  // The failure still names what it could not read.
+  CHECK(failed != NULL, "a response of bytes must fail the operation");
+  CHECK_STR_EQ(failed ? failed->code : NULL, "response_content_type",
+               "a response of bytes fails by its content type");
+  CHECK(failed && failed->msg && strstr(failed->msg, "audio/wav"),
+        "the error does not name the type");
+
+  // No sweep control: no surface of this SDK carries the response body, even
+  // with clean off. The rule is held for a hook that cleans one itself.
+  voxgig_value* desc = cmap(2, "binary$", v_str("bytes"), "type", v_str("audio/wav"));
+  CHECK(v_eq(carried("audio/wav", true), desc), "a carried response of bytes is described");
+  CHECK(v_str_eq(carried("", true), RESPONSE), "a carried response with no type stays");
+  CHECK(v_str_eq(carried("application/json", true), RESPONSE),
+        "a carried response that is text stays");
+  CHECK(v_str_eq(carried("audio/wav", false), RESPONSE),
+        "with clean off a carried response of bytes stays");
+}
+
 int main(void) {
   build_forms();
+  build_content_forms();
 
   Target target;
   if (!usable_op(&target)) {
     printf("SKIP: no operation of this SDK completes against a plain 200; nothing to sweep\\n");
-    return 0;
+    sweep_content();
+    TEST_SUMMARY("clean");
   }
   Target* op = &target;
 
@@ -569,18 +839,16 @@ int main(void) {
   // out whichever name prepare_auth placed.
   drive(make_sdk_with(SC_OK, NULL, NULL, cmap(1, "name", v_str("zzcred"))), op, NULL);
 
-  // A credential mistyped as a map. The C validator defaults rather than
-  // rejects, so what the constructor produced is swept instead: a string
-  // quoting the value, cleaned the way a validation message is.
-  ${Name}SDK* mistyped = ${ident}_sdk_new(offline(cmap(2,
+  // A credential mistyped as a map is rejected by validation, whose message
+  // quotes the value it rejected.
+  PNError* rejected = NULL;
+  ${Name}SDK* refused = ${ident}_sdk_new(offline(cmap(2,
     "apikey", cmap(1, "value", v_str(CANARY_APIKEY)),
-    "clean", cmap(1, "values", v_str(CANARY_VALUE)))));
-  {
-    char quoted[256];
-    snprintf(quoted, sizeof(quoted), "apikey: expected string, got {\\"value\\":\\"%s\\"}",
-             CANARY_APIKEY);
-    push("mistyped:quoted", clean_str(sdk_get_root_ctx(mistyped), quoted));
-  }
+    "clean", cmap(1, "values", v_str(CANARY_VALUE)))), &rejected);
+  CHECK(NULL == refused && NULL != rejected, "a credential mistyped as a map should be rejected");
+  if (rejected) push_error("rejected", rejected);
+  ${Name}SDK* mistyped = ${ident}_sdk_new(offline(cmap(1,
+    "clean", cmap(1, "values", v_str(CANARY_VALUE)))), NULL);
 
   // An error a feature hook raises, quoting the request, with explain on.
   Feature* thrower = (Feature*)calloc(1, sizeof(CaptureFeature));
@@ -627,7 +895,7 @@ int main(void) {
     "apikey", v_str(CANARY_APIKEY),
     "secret", v_str(CANARY_SECRET),
     "headers", cmap(1, "X-Custom-Token", v_str(CANARY_HEADER)),
-    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)SC_NOTFOUND)))));
+    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)SC_NOTFOUND)))), NULL);
   PNError* barerr = drive(bare, op, NULL);
   CHECK(barerr != NULL, "the 404 scenario must throw without a clean block");
 
@@ -639,6 +907,20 @@ int main(void) {
   CHECK(NULL == directerr && get_bool(direct, "ok", &directok) && !directok,
         "a transport failure should fail direct()");
   push_value("direct", direct);
+
+  // The clean registry holds every credential in plain form, and is no option.
+  {
+    voxgig_value* held = sdk_options_map(${ident}_sdk_new(offline(cmap(1,
+      "apikey", v_str(CANARY_APIKEY))), NULL));
+    char* heldjson = voxgig_jsonify(held, NULL);
+    CHECK_STR_EQ(header(held, "apikey"), CANARY_APIKEY, "options_map keeps the caller's apikey");
+    char* at = strstr(heldjson, CANARY_APIKEY);
+    if (at) memmove(at, at + strlen(CANARY_APIKEY), strlen(at + strlen(CANARY_APIKEY)) + 1);
+    char heldfound[4096];
+    CHECK(0 == leaks(heldjson, heldfound, sizeof(heldfound)),
+          "options_map carries a credential beyond the option the caller set");
+    if (heldfound[0]) fprintf(stderr, "options_map: [%s]\\n", heldfound);
+  }
 
   size_t nleaks = 0;
   char found[4096];
@@ -721,7 +1003,7 @@ int main(void) {
   // A registered value used as a property name is masked; names that mask
   // alike are all kept.
   ${Name}SDK* named = ${ident}_sdk_new(offline(cmap(1,
-    "clean", cmap(1, "values", v_str("ZZVAL-abc123,ZZVAL-xyz789")))));
+    "clean", cmap(1, "values", v_str("ZZVAL-abc123,ZZVAL-xyz789")))), NULL);
   voxgig_value* renamed = clean_util(sdk_get_root_ctx(named), cmap(3,
     "ZZVAL-abc123", v_num(1), "ZZVAL-xyz789", v_num(2), "plain", v_num(3)));
   voxgig_map* rm = voxgig_as_map(renamed);
@@ -743,7 +1025,7 @@ int main(void) {
     cs.options = cmap(1, "clean", cmap(1, "values", v_str("CALLER-SEEDED-2")));
     cs.config = config;
     Context* cctx = make_context_util(cs, NULL);
-    cctx->options = make_options_util(cctx);
+    cctx->options = make_options_util(cctx, NULL);
     char want[128];
     snprintf(want, sizeof(want), "a %s b %s", MASK, MASK);
     CHECK_STR_EQ(clean_str(cctx, "a CONFIG-SEEDED-1 b CALLER-SEEDED-2"), want,
@@ -763,13 +1045,16 @@ int main(void) {
   // name and id, is not read at all, and nor are rbac's rules, keyed by entity
   // and operation names.
   {
+    voxgig_value* providers = v_list();
+    voxgig_list_push(voxgig_as_list(providers),
+                     cmap(2, "name", v_str("static"), "token", v_str("ZZTOKEN-feat456")));
     ${Name}SDK* featured = ${ident}_sdk_new(offline(cmap(3,
       "apikey", v_str(CANARY_APIKEY),
       "feature", cmap(3,
         "secrets", cmap(3,
           "active", v_bool(false),
           "name", v_str("ZZNAME-feat123"),
-          "token", v_str("ZZTOKEN-feat456")),
+          "providers", providers),
         "rbac", cmap(2,
           "active", v_bool(false),
           "rules", cmap(1, "zztoken.load", v_str("PLAINRULE-k7j5h3g1"))),
@@ -778,7 +1063,7 @@ int main(void) {
           "entity", cmap(1, "zztoken", cmap(1, "ZZTOKEN01",
             cmap(1, "note", v_str("PLAINRECORD-t5r3e1w9")))))),
       "entity", cmap(1, "zztoken", cmap(1, "alias",
-        cmap(1, "zzkey", v_str("PLAINALIAS-m2n4b6v8")))))));
+        cmap(1, "zzkey", v_str("PLAINALIAS-m2n4b6v8")))))), NULL);
     Context* fctx = sdk_get_root_ctx(featured);
     char want[128];
     snprintf(want, sizeof(want), "ZZNAME-feat123 %s", MASK);
@@ -791,6 +1076,12 @@ int main(void) {
     CHECK_STR_EQ(clean_str(fctx, "rule PLAINRULE-k7j5h3g1"), "rule PLAINRULE-k7j5h3g1",
                  "an rbac rule keyed by entity and operation is not registered");
   }
+
+  // No body of bytes leaves the SDK in any form.
+  sweep_content();
+
+  // Nor a response of bytes.
+  response_sweep(op);
 
   TEST_SUMMARY("clean");
 }

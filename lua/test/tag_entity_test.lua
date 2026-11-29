@@ -46,7 +46,7 @@ describe("TagEntity", function()
     assert.is_not_nil(ent)
   end)
 
-  -- Feature #4: the entity stream(action, ...) method runs the op pipeline and
+  -- The entity stream(action, ...) method runs the op pipeline and
   -- returns an iterator over result items. With the streaming feature active it
   -- yields the feature's incremental output; otherwise it falls back to the
   -- materialised list so stream always yields.
@@ -154,8 +154,63 @@ describe("TagEntity", function()
         return
       end
     end
+    if setup.live and os.getenv("VOXGIG_GETONLY_GUARD") == "TRUE" then
+      print("LIVE STEP {\"id\":\"tag.create.0\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs POST /tags\"}")
+      print("LIVE STEP {\"id\":\"tag.update.2\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs PUT /tags/{id}\"}")
+      print("LIVE STEP {\"id\":\"tag.remove.4\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs DELETE /tags/{id}\"}")
+      print("LIVE STEP {\"id\":\"tag.list.5\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: checks a removal this run does not make\"}")
+    local client = setup.client
+    if setup.live then
+      local _live_id = nil
+      if not setup.synthetic_only then
+        _live_id = setup.idmap["tag01"]
+      end
+      runner.live_pace()
+      runner.live_existing(pending, setup, LIVE_STRICT, "tag", function()
+        return client:Tag(nil):list({}, nil)
+      end, "id", _live_id)
+    end
+
+    -- Bootstrap entity data from existing test data.
+    local tag_ref01_data_raw = vs.items(helpers.to_map(
+      vs.getpath(setup.data, "existing.tag")))
+    local tag_ref01_data = nil
+    if #tag_ref01_data_raw > 0 then
+      tag_ref01_data = helpers.to_map(tag_ref01_data_raw[1][2])
+    end
+
+    if setup.live then
+      runner.live_pace()
+    end
+    -- LIST
+    local tag_ref01_ent = client:Tag(nil)
+    local tag_ref01_match = {}
+
+    local tag_ref01_list_result, err = tag_ref01_ent:list(tag_ref01_match, nil)
+    assert.is_nil(err)
+    assert.is_table(tag_ref01_list_result)
+
+    if setup.live then
+      runner.live_pace()
+    end
+    -- LOAD
+    local tag_ref01_match_dt0 = {
+      id = tag_ref01_data["id"],
+    }
+    local tag_ref01_data_dt0_loaded, err = tag_ref01_ent:load(tag_ref01_match_dt0, nil)
+    assert.is_nil(err)
+    local tag_ref01_data_dt0_load_result = helpers.to_map(type(tag_ref01_data_dt0_loaded) == 'table' and tag_ref01_data_dt0_loaded.data_get and tag_ref01_data_dt0_loaded:data_get() or tag_ref01_data_dt0_loaded)
+    assert.is_not_nil(tag_ref01_data_dt0_load_result)
+    assert.is_true(runner.live_same_id(tag_ref01_data_dt0_load_result["id"], tag_ref01_data["id"]))
+
+      return
+    end
+
     local client = setup.client
 
+    if setup.live then
+      runner.live_pace()
+    end
     -- CREATE
     local tag_ref01_ent = client:Tag(nil)
     local tag_ref01_data = helpers.to_map(vs.getprop(
@@ -167,6 +222,9 @@ describe("TagEntity", function()
     assert.is_not_nil(tag_ref01_data)
     assert.is_not_nil(tag_ref01_data["id"])
 
+    if setup.live then
+      runner.live_pace()
+    end
     -- LIST
     local tag_ref01_match = {}
 
@@ -179,6 +237,9 @@ describe("TagEntity", function()
       { id = tag_ref01_data["id"] })
     assert.is_false(vs.isempty(found_item))
 
+    if setup.live then
+      runner.live_pace()
+    end
     -- UPDATE
     local tag_ref01_data_up0_up = {
       id = tag_ref01_data["id"],
@@ -192,9 +253,12 @@ describe("TagEntity", function()
     assert.is_nil(err)
     local tag_ref01_resdata_up0 = helpers.to_map(type(tag_ref01_resdata_up0_result) == 'table' and tag_ref01_resdata_up0_result.data_get and tag_ref01_resdata_up0_result:data_get() or tag_ref01_resdata_up0_result)
     assert.is_not_nil(tag_ref01_resdata_up0)
-    assert.are.equal(tag_ref01_resdata_up0["id"], tag_ref01_data_up0_up["id"])
+    assert.is_true(runner.live_same_id(tag_ref01_resdata_up0["id"], tag_ref01_data_up0_up["id"]))
     assert.are.equal(tag_ref01_resdata_up0[tag_ref01_markdef_up0_name], tag_ref01_markdef_up0_value)
 
+    if setup.live then
+      runner.live_pace()
+    end
     -- LOAD
     local tag_ref01_match_dt0 = {
       id = tag_ref01_data["id"],
@@ -203,8 +267,11 @@ describe("TagEntity", function()
     assert.is_nil(err)
     local tag_ref01_data_dt0_load_result = helpers.to_map(type(tag_ref01_data_dt0_loaded) == 'table' and tag_ref01_data_dt0_loaded.data_get and tag_ref01_data_dt0_loaded:data_get() or tag_ref01_data_dt0_loaded)
     assert.is_not_nil(tag_ref01_data_dt0_load_result)
-    assert.are.equal(tag_ref01_data_dt0_load_result["id"], tag_ref01_data["id"])
+    assert.is_true(runner.live_same_id(tag_ref01_data_dt0_load_result["id"], tag_ref01_data["id"]))
 
+    if setup.live then
+      runner.live_pace()
+    end
     -- REMOVE
     local tag_ref01_match_rm0 = {
       id = tag_ref01_data["id"],
@@ -212,6 +279,9 @@ describe("TagEntity", function()
     local _, err = tag_ref01_ent:remove(tag_ref01_match_rm0, nil)
     assert.is_nil(err)
 
+    if setup.live then
+      runner.live_pace()
+    end
     -- LIST
     local tag_ref01_match_rt0 = {}
 

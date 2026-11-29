@@ -3,7 +3,6 @@
 from __future__ import annotations
 import re
 import random
-import time
 
 from joplin_sdk.utility.voxgig_struct import voxgig_struct as vs
 from joplin_sdk.feature.base_feature import JoplinBaseFeature
@@ -25,6 +24,22 @@ def item_envelope_key(restf):
     merge = restf[2].get("`$MERGE`") if isinstance(restf[2], dict) else None
     m = ITEM_ENVELOPE_RE.match(merge) if isinstance(merge, str) else None
     return None if m is None else m.group(1)
+
+
+# The entity's declared identity field (`entity.id.field`), where it names
+# one other than the `id` every record already carries.
+def _declared_id_field(config, entity_name):
+    field = vs.getpath(config, ["entity", entity_name, "id", "field"])
+    return field if isinstance(field, str) and field not in ("", "id") else None
+
+
+def _seed_id(config, key, val, path):
+    if len(path) == 2 and isinstance(val, dict) and key is not None:
+        val["id"] = key
+        id_field = _declared_id_field(config, path[0])
+        if id_field is not None:
+            val[id_field] = key
+    return val
 
 
 # The record the mock keeps: the request data without `$body`, which only the
@@ -55,10 +70,7 @@ class JoplinTestFeature(JoplinBaseFeature):
         self.client.mode = "test"
 
         # Ensure entity ids are correct.
-        vs.walk(entity, lambda key, val, parent, path: (
-            val.__setitem__("id", key) if len(path) == 2 and isinstance(val, dict) and key is not None else None,
-            val
-        )[-1])
+        vs.walk(entity, lambda key, val, parent, path: _seed_id(ctx.config, key, val, path))
 
         test_self = self
 
@@ -111,21 +123,8 @@ class JoplinTestFeature(JoplinBaseFeature):
             if not isinstance(entmap, dict):
                 entmap = {}
 
-            # For single-entity ops (load, remove) with an empty explicit
-            # match, fall back to the id the entity client already knows from a
-            # prior create/load (in fctx.match / fctx.data). Mirrors the TS
-            # mock where param() resolves the id from that accumulated state.
-            def _resolve_match(explicit):
-                if isinstance(explicit, dict) and len(explicit) > 0:
-                    return explicit
-                for src in (getattr(fctx, "match", None), getattr(fctx, "data", None)):
-                    v = vs.getprop(src, "id") if src is not None else None
-                    if v is not None and v != "__UNDEFINED__":
-                        return {"id": v}
-                return {}
-
             if op.name == "load":
-                args = test_self.build_args(fctx, op, _resolve_match(fctx.reqmatch))
+                args = test_self.build_args(fctx, op, fctx.reqmatch)
                 found = vs.select(entmap, args)
                 ent = vs.getelem(found, 0)
                 if ent is None:
@@ -146,25 +145,7 @@ class JoplinTestFeature(JoplinBaseFeature):
                 return respond(200, out)
 
             elif op.name == "update" or op.name == "patch":
-                # Match the existing entity by id only (or its alias). reqdata
-                # also contains the new field values, which would otherwise
-                # cause select to filter out the entity we want to update.
-                # When reqdata has no id, fall back to the id the entity
-                # client carries from a prior create/load (in fctx.match /
-                # fctx.data), mirroring the TS mock where param(ctx,'id')
-                # resolves from accumulated state.
-                update_match = {}
-                if isinstance(fctx.reqdata, dict):
-                    if "id" in fctx.reqdata:
-                        update_match["id"] = fctx.reqdata["id"]
-                    alias_map = getattr(op, "alias_map", None)
-                    if alias_map is not None:
-                        alias_id = vs.getprop(alias_map, "id")
-                        if alias_id is not None and alias_id in fctx.reqdata:
-                            update_match[alias_id] = fctx.reqdata[alias_id]
-                if not update_match:
-                    update_match = _resolve_match({})
-                args = test_self.build_args(fctx, op, update_match)
+                args = test_self.build_args(fctx, op, _record(fctx.reqdata))
                 found = vs.select(entmap, args)
                 ent = vs.getelem(found, 0)
                 if ent is None:
@@ -177,7 +158,7 @@ class JoplinTestFeature(JoplinBaseFeature):
                 return respond(200, out)
 
             elif op.name == "remove":
-                args = test_self.build_args(fctx, op, _resolve_match(fctx.reqmatch))
+                args = test_self.build_args(fctx, op, fctx.reqmatch)
                 found = vs.select(entmap, args)
                 ent = vs.getelem(found, 0)
                 # Remove only the first matched entity. If nothing matches,
@@ -198,6 +179,9 @@ class JoplinTestFeature(JoplinBaseFeature):
                 ent = vs.clone(_record(fctx.reqdata))
                 if isinstance(ent, dict):
                     ent["id"] = eid
+                    id_field = _declared_id_field(fctx.config, op.entity)
+                    if id_field is not None and ent.get(id_field) is None:
+                        ent[id_field] = eid
                     if isinstance(eid, str):
                         entmap[eid] = ent
                     vs.delprop(ent, "$KEY")
@@ -237,31 +221,29 @@ class JoplinTestFeature(JoplinBaseFeature):
             mx = mn if mx is None else int(mx)
             return mn if mx <= mn else mn + ((mx - mn) >> 1)
 
-        def sleep(ms):
-            if ms is None or ms <= 0:
-                return
-            net_sleep = vs.getprop(net, "sleep")
-            if callable(net_sleep):
-                net_sleep(ms)
-                return
-            time.sleep(ms / 1000.0)
+        def sleep(ms, fetchdef):
+            signal = fetchdef.get("signal") if isinstance(fetchdef, dict) else None
+            return self._wait(ms, vs.getprop(net, "sleep"), signal)
 
         def netsim_fetcher(fctx, url, fetchdef):
             self._netcalls += 1
             call = self._netcalls
 
             if vs.getprop(net, "offline") is True:
-                sleep(pick_latency())
+                if sleep(pick_latency(), fetchdef):
+                    return None, self._aborted(fctx)
                 return None, fctx.make_error("netsim_offline",
                     'Simulated network offline (URL was: "' + url + '")')
 
             if call <= int(vs.getprop(net, "errorTimes") or 0):
-                sleep(pick_latency())
+                if sleep(pick_latency(), fetchdef):
+                    return None, self._aborted(fctx)
                 return None, fctx.make_error("netsim_conn",
                     "Simulated connection error (call " + str(call) + ")")
 
             if call <= int(vs.getprop(net, "failTimes") or 0):
-                sleep(pick_latency())
+                if sleep(pick_latency(), fetchdef):
+                    return None, self._aborted(fctx)
                 status = vs.getprop(net, "failStatus")
                 status = 503 if status is None else status
                 return {
@@ -272,7 +254,8 @@ class JoplinTestFeature(JoplinBaseFeature):
                     "headers": {},
                 }, None
 
-            sleep(pick_latency())
+            if sleep(pick_latency(), fetchdef):
+                return None, self._aborted(fctx)
             return inner(fctx, url, fetchdef)
 
         return netsim_fetcher
@@ -320,25 +303,46 @@ class JoplinTestFeature(JoplinBaseFeature):
         qand = []
         q = {"`$AND`": qand}
 
-        if args is not None:
-            keys = vs.keysof(args)
-            if keys is not None:
-                for key in keys:
-                    is_id = (key == "id")
-                    selected = vs.select(reqd, key)
-                    is_reqd = not vs.isempty(selected)
+        ename = ctx.entity.get_name()
+        idfrom = vs.getpath(ctx.config, "entity." + ename + ".id.from")
+        if not isinstance(idfrom, dict):
+            idfrom = {}
 
-                    if is_id or is_reqd:
-                        v = ctx.utility.param(ctx, key)
-                        ka = None
-                        if op.alias is not None:
-                            ka = vs.getprop(op.alias, key)
+        names = list(vs.keysof(args) or []) if args is not None else []
 
-                        qor = [{key: v}]
-                        if ka is not None and isinstance(ka, str):
-                            qor.append({ka: v})
+        # With no id in the call, the entity's held id (or composite parts) stands in.
+        if vs.getprop(args, "id") is None:
+            parts = vs.getpath(ctx.config, "entity." + ename + ".id.parts")
+            if not isinstance(parts, list):
+                parts = [] if opname == "list" else ["id"]
+            for part in parts:
+                pname = str(part)
+                if pname not in names and (_held(getattr(ctx, "match", None), pname) or
+                                           _held(getattr(ctx, "data", None), pname)):
+                    names.append(pname)
 
-                        qand.append({"`$OR`": qor})
+        for key in names:
+            is_id = (key == "id")
+            selected = vs.select(reqd, key)
+            is_reqd = not vs.isempty(selected)
+
+            if is_id or is_reqd:
+                v = ctx.utility.param(ctx, key)
+                ka = None
+                if op.alias is not None:
+                    ka = vs.getprop(op.alias, key)
+
+                qor = [{key: v}]
+                if ka is not None and isinstance(ka, str):
+                    qor.append({ka: v})
+
+                # An alternative, never a replacement: a seed keeping the
+                # parameter flat is still found.
+                kf = idfrom.get(key)
+                if isinstance(kf, str) and kf != key:
+                    qor.append(_nest(kf, v))
+
+                qand.append({"`$OR`": qor})
 
         q["`$AND`"] = qand
 
@@ -346,3 +350,16 @@ class JoplinTestFeature(JoplinBaseFeature):
             ctx.ctrl.explain["test"] = {"query": q}
 
         return q
+
+
+def _held(src, key):
+    v = vs.getprop(src, key) if src is not None else None
+    return v is not None and v != "__UNDEFINED__"
+
+
+# The value under a dotted record path, as a nested dict.
+def _nest(path, value):
+    out = value
+    for key in reversed(path.split(".")):
+        out = {key: out}
+    return out

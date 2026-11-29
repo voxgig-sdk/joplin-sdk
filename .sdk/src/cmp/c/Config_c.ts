@@ -7,13 +7,9 @@ import {
   configDefinition,
   configReprSetting,
   each,
-  isAuthActive,
   isConfigData,
-  resolveAuthIn,
-  resolveAuthName,
-  isHttpBasicAuth,
-  resolveAuthPrefix,
   targetFeatures,
+  templateSafe,
 } from '@voxgig/sdkgen'
 
 
@@ -88,19 +84,18 @@ FEATURE_TEST_SRCS += $(wildcard tests/feature/${fname}/*.c)
             Content(`
 # No plugin group is active: the plugin layer (the kinds, the socket HTTP
 # client and its OpenSSL binding, the encoders, the clock and the
-# child-process launcher) is on disk but NOT compiled, and nothing beyond
-# libc is linked. A chain of built-ins needs none of it.
+# child-process launcher) is on disk but NOT compiled, and this feature adds
+# nothing to LDLIBS. A chain of built-ins needs none of it.
 `)
           }
           else {
             Content(`
 # A plugin group is active: the selected kinds and the five shared helpers
 # they call (the socket HTTP client and its OpenSSL binding, the encoders,
-# the clock and the child-process launcher), with the two external
-# libraries they bring - OpenSSL for the vault kinds' TLS, libcurl for the
-# token-exchange transport of last resort in kinds.c.
+# the clock and the child-process launcher), with the external library they
+# bring - OpenSSL for the vault kinds' TLS.
 FEATURE_SRCS += $(wildcard feature/${fname}/plugins/*.c)
-LDLIBS += -lssl -lcrypto -lcurl
+LDLIBS += -lssl -lcrypto
 `)
           }
         })
@@ -142,136 +137,6 @@ ${syms.map((sym: string, i: number) => `  ${fname.toUpperCase()}_KINDS[${i}] = $
   return ${fname.toUpperCase()}_KINDS;
 }
 `}`)
-
-          if ('secrets' !== fname) return
-
-          if (0 === groups) {
-            Content(`
-// THE EXCHANGE TRANSPORT OF LAST RESORT, when no plugin group is active:
-// there is none. The c core ships no HTTP client, and libcurl is bundled
-// with the plugin groups only (see tm/c/Makefile), so a token purchase
-// needs options.system.fetch - the seam every live c request already uses.
-// Reached only by an exchange whose caller supplied no transport; a chain
-// that resolves a static credential never comes here.
-voxgig_value* secrets_rawfetch(Context* ctx, const char* url,
-                               voxgig_value* fetchdef, PNError** err) {
-  (void)url; (void)fetchdef;
-  *err = context_make_error(ctx, "secrets_no_transport",
-    "secrets: the token exchange has no HTTP transport: this SDK selected no "
-    "secrets plugin group, so libcurl is not linked; supply "
-    "options.system.fetch or activate a plugin group");
-  return NULL;
-}
-`)
-            return
-          }
-
-          Content(`
-// THE EXCHANGE TRANSPORT OF LAST RESORT (go's rawExchangeFetch): plain
-// libcurl, answering the same transport-shaped map the system.fetch seam
-// promises ({status, statusText, headers, json(), body}). It exists so an
-// exchange works with ordinary SDK options - requiring a custom transport
-// for the COMMON case would refuse every live token purchase before a
-// request was made. Deliberately NOT the SDK transport: that is what the
-// secrets feature wraps, and sending the token request back through it
-// would recurse on the first expiry.
-//
-// libcurl is linked because a plugin group is active in this model; the
-// Makefile adds -lcurl on exactly that condition.
-
-#include <curl/curl.h>
-
-typedef struct {
-  char* data;
-  size_t len;
-} SecretsBuf;
-
-static size_t secrets_curl_write(char* ptr, size_t size, size_t nmemb, void* ud) {
-  SecretsBuf* b = (SecretsBuf*)ud;
-  size_t add = size * nmemb;
-  char* grown = (char*)realloc(b->data, b->len + add + 1);
-  if (NULL == grown) return 0;
-  b->data = grown;
-  memcpy(b->data + b->len, ptr, add);
-  b->len += add;
-  b->data[b->len] = '\\0';
-  return add;
-}
-
-voxgig_value* secrets_rawfetch(Context* ctx, const char* url,
-                               voxgig_value* fetchdef, PNError** err) {
-  static bool inited = false;
-  *err = NULL;
-  if (!inited) {
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-    inited = true;
-  }
-
-  CURL* curl = curl_easy_init();
-  if (NULL == curl) {
-    *err = context_make_error(ctx, "secrets_transport", "secrets: curl_easy_init failed");
-    return NULL;
-  }
-
-  const char* method = get_str(fetchdef, "method");
-  if (NULL == method || '\\0' == method[0]) method = "POST";
-
-  struct curl_slist* hdrs = NULL;
-  voxgig_value* headers = getp(fetchdef, "headers");
-  if (voxgig_is_map(headers)) {
-    voxgig_map* hm = voxgig_as_map(headers);
-    for (size_t i = 0; i < hm->len; i++) {
-      if (!voxgig_is_string(hm->entries[i].value)) continue;
-      size_t klen = strlen(hm->entries[i].key);
-      const char* v = voxgig_as_string(hm->entries[i].value);
-      char* line = (char*)malloc(klen + 2 + strlen(v) + 1);
-      sprintf(line, "%s: %s", hm->entries[i].key, v);
-      hdrs = curl_slist_append(hdrs, line);
-      free(line);
-    }
-  }
-
-  SecretsBuf body = {NULL, 0};
-  curl_easy_setopt(curl, CURLOPT_URL, url);
-  curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, secrets_curl_write);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-  const char* reqbody = get_str(fetchdef, "body");
-  if (NULL != reqbody) {
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, reqbody);
-  }
-
-  CURLcode rc = curl_easy_perform(curl);
-  long status = 0;
-  if (CURLE_OK == rc) {
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-  }
-  curl_slist_free_all(hdrs);
-  curl_easy_cleanup(curl);
-
-  if (CURLE_OK != rc) {
-    char msg[512];
-    snprintf(msg, sizeof(msg), "secrets: token exchange transport failed: %s (URL was: \\"%s\\")",
-             curl_easy_strerror(rc), url);
-    free(body.data);
-    *err = context_make_error(ctx, "secrets_transport", msg);
-    return NULL;
-  }
-
-  const char* text = body.data ? body.data : "";
-  voxgig_value* parsed = json_parse(text);
-  voxgig_value* out = cmap(5,
-    "status", v_num((double)status),
-    "statusText", v_str(status >= 400 ? "ERR" : "OK"),
-    "headers", v_map(),
-    "json", json_thunk(parsed),
-    "body", v_str(text));
-  free(body.data);
-  return out;
-}
-`)
         })
       })
     }
@@ -296,21 +161,8 @@ const Config = cmp(async function Config(props: any) {
 
   const headers = getModelPath(model, `main.${KIT}.config.headers`) || {}
 
-  const authActive = isAuthActive(model)
-  const authPrefix = resolveAuthPrefix(model)
-  // `in` and `name` travel with the prefix now. They were resolved by apidef
-  // all along and dropped here, so an apiKey-in-query API got an
-  // Authorization header it does not read. Emitted only when they differ from
-  // the defaults, so a header/Authorization SDK's config.c is byte-identical
-  // to what it generated before (Config_ts and Config_go do the same).
-  const authIn = resolveAuthIn(model)
-  const authName = resolveAuthName(model)
-  const authBasic = isHttpBasicAuth(model)
-
-  let baseUrl = ''
-  try { baseUrl = getModelPath(model, `main.${KIT}.info.servers.0.url`) } catch (_e) { }
-
-  const { def: configDef, json: configJson } = configDefinition(model, target.name)
+  const { def: configDef, json } = configDefinition(model, target.name)
+  const configJson = templateSafe('json', json)
   const asData = isConfigData(configJson, configReprSetting(model))
 
   // The feature block comes from configDefinition's def, not from f.config,
@@ -327,7 +179,7 @@ const Config = cmp(async function Config(props: any) {
   })
 
   const options: any = {
-    base: baseUrl,
+    base: configDef.options.base,
     headers,
     entity: entityOptions,
   }
@@ -336,17 +188,8 @@ const Config = cmp(async function Config(props: any) {
   if (null != configDef.options.server) {
     options.server = configDef.options.server
   }
-  if (authActive) {
-    options.auth = { prefix: authPrefix }
-    if (authBasic) {
-      options.auth.basic = true
-    }
-    if ('header' !== authIn) {
-      options.auth.in = authIn
-    }
-    if ('Authorization' !== authName) {
-      options.auth.name = authName
-    }
+  if (null != configDef.options.auth) {
+    options.auth = configDef.options.auth
   }
 
   const entityConfig = configDef.entity
@@ -414,7 +257,7 @@ voxgig_value* shared_config(void) {
 #include <string.h>
 
 voxgig_value* make_config(void) {
-  return ${formatCValue(config, 1)};
+  return ${templateSafe('c', formatCValue(config, 1))};
 }
 
 // SHARED CONFIG (sdkgen rung L2).

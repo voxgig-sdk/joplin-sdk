@@ -8,11 +8,11 @@ module JoplinUtilities
     point = ctx.point
     spec.step = "resform" if spec
     return nil if result.nil? || !result.ok
-    transform = JoplinHelpers.to_map(VoxgigStruct.getprop(point, "transform"))
+    transform = JoplinHelpers.to_map(JoplinStruct.getprop(point, "transform"))
     return nil unless transform
-    resform = VoxgigStruct.getprop(transform, "res")
+    resform = JoplinStruct.getprop(transform, "res")
     return nil unless resform
-    resdata = VoxgigStruct.transform({
+    resdata = JoplinStruct.transform({
       "ok" => result.ok, "status" => result.status, "statusText" => result.status_text,
       "headers" => result.headers, "body" => result.body, "err" => result.err,
       "resdata" => result.resdata, "resmatch" => result.resmatch,

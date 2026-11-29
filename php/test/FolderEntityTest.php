@@ -49,7 +49,7 @@ class FolderEntityTest extends TestCase
         $this->assertNotNull($ent);
     }
 
-    // Feature #4: the entity stream(action, ...) method runs the op pipeline
+    // The entity stream(action, ...) method runs the op pipeline
     // and yields result items. With the streaming feature active it yields the
     // feature's incremental output; otherwise it falls back to the materialised
     // list so stream always yields.
@@ -173,6 +173,24 @@ class FolderEntityTest extends TestCase
         $this->assertSame(2, $client->_cost["total"]["attempts"]);
     }
 
+    public function test_validate_list_response(): void
+    {
+        $cfg = JoplinConfig::shared_config();
+        if (!isset($cfg["feature"]["validate"])) {
+            $this->markTestSkipped('feature not present in this SDK: validate');
+        }
+        $opts = ["feature" => ["validate" => ["active" => true, "request" => false, "response" => true]]];
+        $listed = JoplinSDK::test(['entity' => ['folder' => ['v1' => []]]], $opts)->Folder(null)->list(null, null);
+        $this->assertSame(['v1'], array_map(fn($ent) => $ent->data_get()['id'] ?? null, $listed));
+        $err = null;
+        try {
+            JoplinSDK::test(['entity' => ['folder' => ['v1' => ['created_time' => 'x']]]], $opts)->Folder(null)->list(null, null);
+        } catch (\Throwable $e) {
+            $err = $e;
+        }
+        $this->assertSame('validate_failed', $err->sdk_code ?? null);
+    }
+
     public function test_validate(): void
     {
         $cfg = JoplinConfig::shared_config();
@@ -189,6 +207,16 @@ class FolderEntityTest extends TestCase
         $this->assertSame('validate_failed', $err->sdk_code ?? null);
     }
 
+    public function test_validate_bare_list(): void
+    {
+        $cfg = JoplinConfig::shared_config();
+        if (!isset($cfg["feature"]["validate"])) {
+            $this->markTestSkipped('feature not present in this SDK: validate');
+        }
+        $client = JoplinSDK::test(null, ["feature" => ["validate" => ["active" => true]]]);
+        $this->assertIsArray($client->Folder(null)->list(null, null));
+    }
+
     public function test_basic_flow(): void
     {
         $setup = folder_basic_setup(null);
@@ -201,8 +229,57 @@ class FolderEntityTest extends TestCase
                 return;
             }
         }
+        if (!empty($setup["live"]) && getenv('VOXGIG_GETONLY_GUARD') === "TRUE") {
+            fwrite(STDOUT, 'LIVE STEP {"id":"folder.create.0","state":"excluded","attempted":false,"reason":"GET-only live run: needs POST /folders"}' . "\n");
+            fwrite(STDOUT, 'LIVE STEP {"id":"folder.update.2","state":"excluded","attempted":false,"reason":"GET-only live run: needs PUT /folders/{id}"}' . "\n");
+            fwrite(STDOUT, 'LIVE STEP {"id":"folder.remove.4","state":"excluded","attempted":false,"reason":"GET-only live run: needs DELETE /folders/{id}"}' . "\n");
+            fwrite(STDOUT, 'LIVE STEP {"id":"folder.list.5","state":"excluded","attempted":false,"reason":"GET-only live run: checks a removal this run does not make"}' . "\n");
+        $client = $setup["client"];
+        if (!empty($setup["live"])) {
+            $_liveId = empty($setup["synthetic_only"]) ? ($setup["idmap"]["folder01"] ?? null) : null;
+            Runner::live_pace();
+            Runner::live_existing($setup, self::LIVE_STRICT, "folder",
+                fn() => $client->Folder(null)->list([], null), "id", $_liveId);
+        }
+
+        // Bootstrap entity data from existing test data.
+        $folder_ref01_data_raw = Vs::items(Helpers::to_map(
+            Vs::getpath($setup["data"], "existing.folder")));
+        $folder_ref01_data = null;
+        if (count($folder_ref01_data_raw) > 0) {
+            $folder_ref01_data = Helpers::to_map($folder_ref01_data_raw[0][1]);
+        }
+
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
+        // LIST
+        $folder_ref01_ent = $client->Folder(null);
+        $folder_ref01_match = [];
+
+        $folder_ref01_list_result = $folder_ref01_ent->list($folder_ref01_match, null);
+        $this->assertIsArray($folder_ref01_list_result);
+
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
+        // LOAD
+        $folder_ref01_match_dt0 = [
+            "id" => $folder_ref01_data["id"],
+        ];
+        $folder_ref01_data_dt0_loaded = $folder_ref01_ent->load($folder_ref01_match_dt0, null);
+        $folder_ref01_data_dt0_load_result = Helpers::to_map(is_object($folder_ref01_data_dt0_loaded) && method_exists($folder_ref01_data_dt0_loaded, 'data_get') ? $folder_ref01_data_dt0_loaded->data_get() : $folder_ref01_data_dt0_loaded);
+        $this->assertNotNull($folder_ref01_data_dt0_load_result);
+        $this->assertTrue(Runner::live_same_id($folder_ref01_data_dt0_load_result["id"] ?? null, $folder_ref01_data["id"]));
+
+            return;
+        }
+
         $client = $setup["client"];
 
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
         // CREATE
         $folder_ref01_ent = $client->Folder(null);
         $folder_ref01_data = Helpers::to_map(Vs::getprop(
@@ -213,6 +290,9 @@ class FolderEntityTest extends TestCase
         $this->assertNotNull($folder_ref01_data);
         $this->assertNotNull($folder_ref01_data["id"]);
 
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
         // LIST
         $folder_ref01_match = [];
 
@@ -224,6 +304,9 @@ class FolderEntityTest extends TestCase
             ["id" => $folder_ref01_data["id"]]);
         $this->assertNotEmpty($found_item);
 
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
         // UPDATE
         $folder_ref01_data_up0_up = [
             "id" => $folder_ref01_data["id"],
@@ -236,9 +319,12 @@ class FolderEntityTest extends TestCase
         $folder_ref01_resdata_up0_result = $folder_ref01_ent->update($folder_ref01_data_up0_up, null);
         $folder_ref01_resdata_up0 = Helpers::to_map(is_object($folder_ref01_resdata_up0_result) && method_exists($folder_ref01_resdata_up0_result, 'data_get') ? $folder_ref01_resdata_up0_result->data_get() : $folder_ref01_resdata_up0_result);
         $this->assertNotNull($folder_ref01_resdata_up0);
-        $this->assertEquals($folder_ref01_resdata_up0["id"], $folder_ref01_data_up0_up["id"]);
+        $this->assertTrue(Runner::live_same_id($folder_ref01_resdata_up0["id"] ?? null, $folder_ref01_data_up0_up["id"]));
         $this->assertEquals($folder_ref01_resdata_up0[$folder_ref01_markdef_up0_name], $folder_ref01_markdef_up0_value);
 
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
         // LOAD
         $folder_ref01_match_dt0 = [
             "id" => $folder_ref01_data["id"],
@@ -246,14 +332,20 @@ class FolderEntityTest extends TestCase
         $folder_ref01_data_dt0_loaded = $folder_ref01_ent->load($folder_ref01_match_dt0, null);
         $folder_ref01_data_dt0_load_result = Helpers::to_map(is_object($folder_ref01_data_dt0_loaded) && method_exists($folder_ref01_data_dt0_loaded, 'data_get') ? $folder_ref01_data_dt0_loaded->data_get() : $folder_ref01_data_dt0_loaded);
         $this->assertNotNull($folder_ref01_data_dt0_load_result);
-        $this->assertEquals($folder_ref01_data_dt0_load_result["id"], $folder_ref01_data["id"]);
+        $this->assertTrue(Runner::live_same_id($folder_ref01_data_dt0_load_result["id"] ?? null, $folder_ref01_data["id"]));
 
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
         // REMOVE
         $folder_ref01_match_rm0 = [
             "id" => $folder_ref01_data["id"],
         ];
         $folder_ref01_ent->remove($folder_ref01_match_rm0, null);
 
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
+        }
         // LIST
         $folder_ref01_match_rt0 = [];
 

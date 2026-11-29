@@ -242,6 +242,22 @@ function skipWithout(name) {
                 await h.op({ op: 'load', path: '/a' }); // miss again
                 (0, node_assert_1.strictEqual)(rec.calls.length, 3);
             });
+            (0, node_test_1.test)('a body that declares another type than JSON passes by, unread', async () => {
+                const sent = [];
+                const rec = recordingServer((_n) => {
+                    const res = (0, harness_1.makeResponse)(200, undefined, { 'content-type': 'audio/wav' });
+                    res.text = async () => 'RIFF';
+                    sent.push(res);
+                    return res;
+                });
+                const h = (0, harness_1.makeClient)({ features: [{ name: 'cache' }], server: rec.server });
+                const a = await h.op({ op: 'load', path: '/w/1/audio' });
+                const b = await h.op({ op: 'load', path: '/w/1/audio' });
+                (0, node_assert_1.strictEqual)(rec.calls.length, 2, 'the body was stored');
+                (0, node_assert_1.strictEqual)(a.ctx.response, sent[0], 'the cache handed on a copy it had read');
+                (0, node_assert_1.strictEqual)(b.ctx.response, sent[1]);
+                (0, node_assert_1.strictEqual)(h.client._cache.bypass, 2);
+            });
         });
     // --- idempotency ----------------------------------------------------------
     if ((0, harness_1.hasFeature)('idempotency'))
@@ -314,6 +330,16 @@ function skipWithout(name) {
                 (0, node_assert_1.strictEqual)(m.total.err, 1);
                 (0, node_assert_1.strictEqual)(m.ops['widget.load'].count, 2);
             });
+            (0, node_test_1.test)('the sink gets the counters once per operation', async () => {
+                const seen = [];
+                const h = (0, harness_1.makeClient)({ features: [
+                        { name: 'metrics', options: { sink: (m) => seen.push(m) } },
+                    ] });
+                await h.op({ op: 'load' });
+                await h.op({ op: 'list' });
+                (0, node_assert_1.deepStrictEqual)(seen.map((m) => m.total.count), [1, 2]);
+                (0, node_assert_1.strictEqual)(seen[1].ops['widget.list'].count, 1);
+            });
         });
     // --- telemetry ------------------------------------------------------------
     if ((0, harness_1.hasFeature)('telemetry'))
@@ -380,6 +406,21 @@ function skipWithout(name) {
                 (0, node_assert_1.strictEqual)(sink.length, 2);
             });
         });
+    // --- one call, one id -----------------------------------------------------
+    if ((0, harness_1.hasFeature)('telemetry') && (0, harness_1.hasFeature)('debug') && (0, harness_1.hasFeature)('audit')) {
+        (0, node_test_1.test)('telemetry, debug and audit carry one call\'s context id', async () => {
+            const h = (0, harness_1.makeClient)({ features: [{ name: 'telemetry' }, { name: 'debug' }, { name: 'audit' }] });
+            await h.op({ op: 'load' });
+            await h.op({ op: 'list' });
+            const ids = (recs) => recs.map((rec) => rec.correlationId);
+            const calls = ids(h.client._audit.records);
+            (0, node_assert_1.strictEqual)(calls.length, 2);
+            (0, node_assert_1.ok)(calls.every((id) => 'string' === typeof id && '' !== id), JSON.stringify(calls));
+            (0, node_assert_1.ok)(calls[0] !== calls[1]);
+            (0, node_assert_1.deepStrictEqual)(ids(h.client._telemetry.spans), calls);
+            (0, node_assert_1.deepStrictEqual)(ids(h.client._debug.entries), calls);
+        });
+    }
     // --- clienttrack ----------------------------------------------------------
     if ((0, harness_1.hasFeature)('clienttrack'))
         (0, node_test_1.describe)('clienttrack', () => {
@@ -635,7 +676,9 @@ function skipWithout(name) {
             (0, node_test_1.test)('default id generation and no exporter', async () => {
                 const h = (0, harness_1.makeClient)({ features: [{ name: 'telemetry' }] });
                 await h.op({ op: 'load' });
-                (0, node_assert_1.ok)(/^t/.test(h.client._telemetry.spans[0].traceId));
+                const span = h.client._telemetry.spans[0];
+                (0, node_assert_1.ok)(/^[0-9a-f]{32}$/.test(span.traceId) && !/^0+$/.test(span.traceId), span.traceId);
+                (0, node_assert_1.ok)(/^[0-9a-f]{16}$/.test(span.spanId) && !/^0+$/.test(span.spanId), span.spanId);
             });
         });
     if ((0, harness_1.hasFeature)('streaming'))

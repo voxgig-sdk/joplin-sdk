@@ -14,15 +14,23 @@ import (
 
 // Folder is the typed data model for the folder entity.
 type Folder struct {
+	CreatedTime *int `json:"created_time,omitempty"`
+	Id *string `json:"id,omitempty"`
+	IsShared *int `json:"is_shared,omitempty"`
+	ParentId *string `json:"parent_id,omitempty"`
+	Title *string `json:"title,omitempty"`
+	UpdatedTime *int `json:"updated_time,omitempty"`
+	UserCreatedTime *int `json:"user_created_time,omitempty"`
+	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// FolderLoadMatch is the typed request payload for Folder.LoadTyped.
+// FolderLoadMatch is the typed request payload for FolderEntity.LoadTyped.
 type FolderLoadMatch struct {
 	Id string `json:"id"`
 	Field *string `json:"field,omitempty"`
 }
 
-// FolderListMatch is the typed request payload for Folder.ListTyped.
+// FolderListMatch is the typed request payload for FolderEntity.ListTyped.
 type FolderListMatch struct {
 	Field *string `json:"field,omitempty"`
 	OrderBy *string `json:"order_by,omitempty"`
@@ -30,7 +38,7 @@ type FolderListMatch struct {
 	Page *int `json:"page,omitempty"`
 }
 
-// FolderCreateData is the typed request payload for Folder.CreateTyped.
+// FolderCreateData is the typed request payload for FolderEntity.CreateTyped.
 type FolderCreateData struct {
 	CreatedTime *int `json:"created_time,omitempty"`
 	Id *string `json:"id,omitempty"`
@@ -42,7 +50,7 @@ type FolderCreateData struct {
 	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// FolderUpdateData is the typed request payload for Folder.UpdateTyped.
+// FolderUpdateData is the typed request payload for FolderEntity.UpdateTyped.
 type FolderUpdateData struct {
 	Id string `json:"id"`
 	CreatedTime *int `json:"created_time,omitempty"`
@@ -54,22 +62,40 @@ type FolderUpdateData struct {
 	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// FolderRemoveMatch is the typed request payload for Folder.RemoveTyped.
+// FolderRemoveMatch is the typed request payload for FolderEntity.RemoveTyped.
 type FolderRemoveMatch struct {
 	Id string `json:"id"`
 }
 
 // Note is the typed data model for the note entity.
 type Note struct {
+	Altitude *float64 `json:"altitude,omitempty"`
+	Author *string `json:"author,omitempty"`
+	Body *string `json:"body,omitempty"`
+	CreatedTime *int `json:"created_time,omitempty"`
+	Id *string `json:"id,omitempty"`
+	IsConflict *int `json:"is_conflict,omitempty"`
+	IsTodo *int `json:"is_todo,omitempty"`
+	Latitude *float64 `json:"latitude,omitempty"`
+	Longitude *float64 `json:"longitude,omitempty"`
+	MarkupLanguage *int `json:"markup_language,omitempty"`
+	ParentId *string `json:"parent_id,omitempty"`
+	SourceUrl *string `json:"source_url,omitempty"`
+	Title *string `json:"title,omitempty"`
+	TodoCompleted *int `json:"todo_completed,omitempty"`
+	TodoDue *int `json:"todo_due,omitempty"`
+	UpdatedTime *int `json:"updated_time,omitempty"`
+	UserCreatedTime *int `json:"user_created_time,omitempty"`
+	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// NoteLoadMatch is the typed request payload for Note.LoadTyped.
+// NoteLoadMatch is the typed request payload for NoteEntity.LoadTyped.
 type NoteLoadMatch struct {
 	Id string `json:"id"`
 	Field *string `json:"field,omitempty"`
 }
 
-// NoteListMatch is the typed request payload for Note.ListTyped.
+// NoteListMatch is the typed request payload for NoteEntity.ListTyped.
 type NoteListMatch struct {
 	Field *string `json:"field,omitempty"`
 	OrderBy *string `json:"order_by,omitempty"`
@@ -77,7 +103,7 @@ type NoteListMatch struct {
 	Page *int `json:"page,omitempty"`
 }
 
-// NoteCreateData is the typed request payload for Note.CreateTyped.
+// NoteCreateData is the typed request payload for NoteEntity.CreateTyped.
 type NoteCreateData struct {
 	Altitude *float64 `json:"altitude,omitempty"`
 	Author *string `json:"author,omitempty"`
@@ -99,7 +125,7 @@ type NoteCreateData struct {
 	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// NoteUpdateData is the typed request payload for Note.UpdateTyped.
+// NoteUpdateData is the typed request payload for NoteEntity.UpdateTyped.
 type NoteUpdateData struct {
 	Id string `json:"id"`
 	Altitude *float64 `json:"altitude,omitempty"`
@@ -121,22 +147,28 @@ type NoteUpdateData struct {
 	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// NoteRemoveMatch is the typed request payload for Note.RemoveTyped.
+// NoteRemoveMatch is the typed request payload for NoteEntity.RemoveTyped.
 type NoteRemoveMatch struct {
 	Id string `json:"id"`
 }
 
 // Tag is the typed data model for the tag entity.
 type Tag struct {
+	CreatedTime *int `json:"created_time,omitempty"`
+	Id *string `json:"id,omitempty"`
+	Title *string `json:"title,omitempty"`
+	UpdatedTime *int `json:"updated_time,omitempty"`
+	UserCreatedTime *int `json:"user_created_time,omitempty"`
+	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// TagLoadMatch is the typed request payload for Tag.LoadTyped.
+// TagLoadMatch is the typed request payload for TagEntity.LoadTyped.
 type TagLoadMatch struct {
 	Id string `json:"id"`
 	Field *string `json:"field,omitempty"`
 }
 
-// TagListMatch is the typed request payload for Tag.ListTyped.
+// TagListMatch is the typed request payload for TagEntity.ListTyped.
 type TagListMatch struct {
 	Field *string `json:"field,omitempty"`
 	OrderBy *string `json:"order_by,omitempty"`
@@ -144,7 +176,7 @@ type TagListMatch struct {
 	Page *int `json:"page,omitempty"`
 }
 
-// TagCreateData is the typed request payload for Tag.CreateTyped.
+// TagCreateData is the typed request payload for TagEntity.CreateTyped.
 type TagCreateData struct {
 	CreatedTime *int `json:"created_time,omitempty"`
 	Id *string `json:"id,omitempty"`
@@ -154,7 +186,7 @@ type TagCreateData struct {
 	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// TagUpdateData is the typed request payload for Tag.UpdateTyped.
+// TagUpdateData is the typed request payload for TagEntity.UpdateTyped.
 type TagUpdateData struct {
 	Id string `json:"id"`
 	CreatedTime *int `json:"created_time,omitempty"`
@@ -164,7 +196,7 @@ type TagUpdateData struct {
 	UserUpdatedTime *int `json:"user_updated_time,omitempty"`
 }
 
-// TagRemoveMatch is the typed request payload for Tag.RemoveTyped.
+// TagRemoveMatch is the typed request payload for TagEntity.RemoveTyped.
 type TagRemoveMatch struct {
 	Id string `json:"id"`
 }
@@ -183,7 +215,7 @@ func asMap(v any) map[string]any {
 
 // entityData unwraps an entity to its data map.
 //
-// Operations resolve to the ENTITY, not the raw data (see AGENTS.md), and an
+// Operations resolve to the ENTITY, not the raw data, and an
 // entity's fields are UNEXPORTED — marshalling one directly yields `{}`, so
 // every typed accessor would silently hand back a zero-valued struct. The
 // typed boundary therefore takes the data hop first.

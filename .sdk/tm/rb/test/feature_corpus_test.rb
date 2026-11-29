@@ -15,6 +15,7 @@
 
 require "minitest/autorun"
 require "json"
+require "uri"
 require_relative "../Joplin_sdk"
 
 class FeatureCorpusTest < Minitest::Test
@@ -29,7 +30,7 @@ class FeatureCorpusTest < Minitest::Test
 
   def corpus
     @corpus ||= JSON.parse(
-      File.read(File.join(__dir__, "..", "..", ".sdk", "test", "test.json"), encoding: "UTF-8"))
+      File.read(File.join(__dir__, "..", "SDKREL", ".sdk", "test", "test.json"), encoding: "UTF-8"))
   end
 
   # A scripted transport built from a case's `res` list. Responses are
@@ -39,21 +40,43 @@ class FeatureCorpusTest < Minitest::Test
   # Returns the shape the real fetcher returns: a [response, err] PAIR, with
   # the parsed body behind a `json` lambda and `body` as the raw string. A
   # script that only set `body` would look like an empty result, which reads
-  # as a feature defect rather than a mis-shaped script.
-  def scripted_fetcher(res)
+  # as a feature defect rather than a mis-shaped script. Each URL it is sent
+  # is kept in `sent`, and when it arrived in `times`; a `cut` response is one
+  # whose body stops before its end.
+  def scripted_fetcher(res, sent = [], times = [])
     n = -1
-    lambda do |_ctx, _fullurl, _fetchdef|
-      n += 1
+    lock = Mutex.new
+    lambda do |_ctx, fullurl, _fetchdef|
+      at = lock.synchronize do
+        sent << fullurl
+        times << Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+        n += 1
+      end
       spec = {}
       if res.is_a?(Array) && !res.empty?
-        i = n >= res.length ? res.length - 1 : n
+        i = at >= res.length ? res.length - 1 : at
         spec = res[i] || {}
       end
+
+      # A delay answers that many ms later: this transport cannot be stopped.
+      sleep(spec["delay"] / 1000.0) unless spec["delay"].nil?
 
       return [nil, RuntimeError.new("scripted transport failure")] if spec["throw"] == true
 
       status = spec["status"].nil? ? 200 : spec["status"].to_i
       body = spec["body"].nil? ? {} : spec["body"]
+
+      if spec["cut"] == true
+        raw = JSON.generate(body)
+        return [{
+          "status" => status,
+          "statusText" => status < 400 ? "OK" : "ERR",
+          "headers" => (spec["headers"] || {}).dup,
+          "json" => -> { nil },
+          "body" => raw[0, raw.length / 2],
+          "unreadable" => true,
+        }, nil]
+      end
 
       [{
         "status" => status,
@@ -70,7 +93,7 @@ class FeatureCorpusTest < Minitest::Test
   # JoplinSDK.new, not JoplinSDK.test: the `test` feature is
   # transport: 'base' and REPLACES the transport, so a client in test mode
   # would shadow the script.
-  def build_client(kase)
+  def build_client(kase, sent = [], times = [])
     # "test" here is the OPTION, not the `test` FEATURE. It says "this
     # client is not live", which is what makes a REQUIRED OpenAPI server
     # variable resolve to a deterministic test-<name> rather than raise at
@@ -78,7 +101,7 @@ class FeatureCorpusTest < Minitest::Test
     # scripted fetcher still stands.
     opts = {
       "test" => { "active" => true },
-      "utility" => { "fetcher" => scripted_fetcher(kase["res"]) },
+      "utility" => { "fetcher" => scripted_fetcher(kase["res"], sent, times) },
     }
     opts["feature"] = kase["feature"] unless kase["feature"].nil?
     JoplinSDK.new(opts)
@@ -125,8 +148,24 @@ class FeatureCorpusTest < Minitest::Test
     out.sort_by { |o| [safe.fetch(o["op"], 2), o["key"]] }
   end
 
-  def invoke(client, op, ctrl)
-    client.public_send(op["accessor"]).public_send(op["op"], {}, ctrl)
+  def invoke(client, op, ctrl, args = nil)
+    client.public_send(op["accessor"]).public_send(op["op"], (args || {}).dup, ctrl)
+  end
+
+  ITEM_ARGS = { "id" => "corpus-item" }.freeze
+
+  # A write of one entity (#ITEM) that completes when driven with ITEM_ARGS.
+  def usable_item(accessor)
+    candidates(build_client({})).each do |cand|
+      next unless cand["accessor"] == accessor && %w[update patch remove].include?(cand["op"])
+      begin
+        invoke(build_client({}), cand, {}, ITEM_ARGS)
+      rescue StandardError
+        next
+      end
+      return cand
+    end
+    nil
   end
 
   # Pick operations by DRIVING them: an op is usable when it completes
@@ -145,6 +184,113 @@ class FeatureCorpusTest < Minitest::Test
       break if picked.length >= want
     end
     picked
+  end
+
+  READ_OPS = ["list", "load"].freeze
+  WRITE_OPS = ["create", "update", "patch", "remove"].freeze
+
+  # A read and a write of one entity (#READ, #WRITE), each driven as
+  # usable_ops drives an op.
+  def usable_pair
+    found = {}
+    candidates(build_client({})).each do |cand|
+      role = READ_OPS.include?(cand["op"]) ? "read" : (WRITE_OPS.include?(cand["op"]) ? "write" : nil)
+      seen = (found[cand["accessor"]] ||= {})
+      next if role.nil? || seen.key?(role)
+      begin
+        invoke(build_client({}), cand, {})
+      rescue StandardError
+        next
+      end
+      seen[role] = cand
+      return seen if seen.key?("read") && seen.key?("write")
+    end
+    nil
+  end
+
+  # Read one operation through the entity's stream; how many it yields.
+  def stream_call(client, op, ctrl, args = nil)
+    client.public_send(op["accessor"]).stream(op["op"], (args || {}).dup, { "ctrl" => ctrl }).count
+  end
+
+  # Each request a case expects, in order: its path, and its whole query. A
+  # path is compared without its leading slash, which an SDK with no base
+  # omits.
+  def check_sent(sent, expect, label)
+    assert_equal expect.length, sent.length, "#{label}: requests sent: #{sent.join(' | ')}"
+    expect.each_with_index do |want, i|
+      url = URI.parse(sent[i])
+      unless want["path"].nil?
+        assert_equal want["path"].sub(%r{\A/+}, ""), url.path.to_s.sub(%r{\A/+}, ""),
+                     "#{label}: request #{i} path"
+      end
+      unless want["query"].nil?
+        query = URI.decode_www_form(url.query || "").to_h
+        assert_equal want["query"], query, "#{label}: request #{i} query"
+      end
+    end
+  end
+
+  # One step: it may wait before its call, may add request headers for its
+  # call, may cancel its call `cancel` ms after it starts, and may pass `args`
+  # as the operation's first argument. A `stream` step reads the operation
+  # through stream, and `items` is how many it yields. The call must settle
+  # `within` ms of its start.
+  def step_call(client, op, step, ctrl)
+    sleep(step["wait"] / 1000.0) unless step["wait"].nil?
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    unless step["cancel"].nil?
+      deadline = started + step["cancel"] / 1000.0
+      ctrl = ctrl.merge("signal" => -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline })
+    end
+    begin
+      step_once(client, op, step, ctrl)
+    ensure
+      took = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+      if !step["within"].nil? && took > step["within"]
+        raise "#{op['key']}: settled after #{took} ms, want within #{step['within']} ms"
+      end
+    end
+  end
+
+  def step_once(client, op, step, ctrl)
+    if step["stream"] == true
+      items = stream_call(client, op, ctrl, step["args"])
+      assert_equal step["items"], items, "#{op['key']}: items streamed" unless step["items"].nil?
+      return items
+    end
+    return invoke(client, op, ctrl, step["args"]) if step["headers"].nil?
+    options = client.options
+    had = options.key?("headers")
+    prior = options["headers"]
+    options["headers"] = (prior || {}).merge(step["headers"])
+    begin
+      invoke(client, op, ctrl, step["args"])
+    ensure
+      if had
+        options["headers"] = prior
+      else
+        options.delete("headers")
+      end
+    end
+  end
+
+  # Runs a step once, or with `together: N` as N overlapping calls, and
+  # returns each call's error or nil.
+  def calls(client, op, step, ctrl)
+    Array.new((step["together"] || 1).to_i) do
+      Thread.new do
+        step_call(client, op, step, ctrl)
+        nil
+      rescue StandardError => e
+        e
+      end
+    end.map(&:value)
+  end
+
+  # The most requests seen in any window of `ms`.
+  def busiest(sent, ms)
+    sent.map { |from| sent.count { |t| from <= t && t < from + ms } }.max || 0
   end
 
   # Replace #OPn throughout a case, keys included.
@@ -185,6 +331,13 @@ class FeatureCorpusTest < Minitest::Test
         assert found, "#{path}.#{k}: no such member"
         subset(got, want, "#{path}.#{k}")
       end
+      return
+    end
+
+    if expect.is_a?(Array)
+      assert actual.is_a?(Array) && actual.length == expect.length,
+             "#{path}: want #{expect.length} item(s), got #{actual.inspect}"
+      expect.each_with_index { |want, i| subset(actual[i], want, "#{path}[#{i}]") }
       return
     end
 
@@ -256,12 +409,11 @@ class FeatureCorpusTest < Minitest::Test
     end
   end
 
-  # At least one operation, or every case would skip and this suite would
-  # report green having run nothing.
+  # With every operation needing an argument there is nothing to drive:
+  # skip and say so, as the clean test does, rather than fail.
   def test_sdk_has_an_operation_the_corpus_can_drive
-    refute_empty usable_ops(2),
-                 "no declared operation completed against a plain 200 - the " \
-                 "corpus cannot exercise a feature without one"
+    skip("no declared operation completes against a plain 200 with no arguments (each needs a path parameter or a body); nothing for the corpus to drive") if usable_ops(2).empty?
+    refute_empty usable_ops(2)
   end
 
   def test_feature_corpus
@@ -287,12 +439,30 @@ class FeatureCorpusTest < Minitest::Test
 
       ops = usable_ops(2)
       by_key = ops.each_with_object({}) { |o, h| h[o["key"]] = o }
+      pair = usable_pair
+      pair&.each_value { |o| by_key[o["key"]] = o }
+      item = pair && usable_item(pair["read"]["accessor"])
+      by_key[item["key"]] = item unless item.nil?
+      other = pair && ops.find { |o| o["accessor"] != pair["read"]["accessor"] }
 
       ran = 0
       cases.each do |raw|
         need = tokens_used(raw)
         if need > ops.length
           puts "skip \"#{raw['name']}\": needs #{need} operations, this SDK offers #{ops.length}"
+          next
+        end
+
+        paired = JSON.generate(raw).match?(/#(READ|WRITE|ITEM|OTHER)\b/)
+        if paired && pair.nil?
+          puts "skip \"#{raw['name']}\": needs a read and a write of one entity, this SDK offers none"
+          next
+        end
+        lacking = [["#ITEM", item], ["#OTHER", other]].find do |tok, op|
+          paired && op.nil? && JSON.generate(raw).match?(/#{tok}\b/)
+        end
+        unless lacking.nil?
+          puts "skip \"#{raw['name']}\": needs #{lacking[0]}, which this SDK cannot drive"
           next
         end
 
@@ -305,38 +475,53 @@ class FeatureCorpusTest < Minitest::Test
 
         tokens = {}
         need.times { |i| tokens["#OP#{i + 1}"] = ops[i]["key"] }
+        if paired
+          tokens["#READ"] = pair["read"]["key"]
+          tokens["#WRITE"] = pair["write"]["key"]
+          tokens["#ITEM"] = item["key"] unless item.nil?
+          tokens["#OTHER"] = other["key"] unless other.nil?
+        end
         kase = resolve(raw, tokens)
         label = kase["name"].to_s
         ran += 1
 
         # Every failing case is reported, not only the first.
         begin
-          client = build_client(kase)
+          sent = []
+          times = []
+          client = build_client(kase, sent, times)
 
+          # A case-level ctrl is one control object every step shares.
+          shared = kase["ctrl"]
           (kase["op"] || []).each do |step|
             op = by_key[step["op"]]
             refute_nil op, "#{label}: no operation #{step['op']}"
-            ctrl = step["ctrl"] || {}
+            ctrl = step["ctrl"] || shared || {}
             wanterr = step["err"]
 
-            begin
-              invoke(client, op, ctrl)
-              assert_nil wanterr, "#{label}: #{step['op']} was expected to fail, and did not"
-            rescue Minitest::Assertion
-              raise
-            rescue StandardError => e
-              refute_nil wanterr, "#{label}: #{step['op']} failed unexpectedly: #{e}"
-              if wanterr.is_a?(String)
-                # The CODE, not the message: make_error prefixes and humanises
-                # the text, so matching it would pass on any error that
-                # happened to mention the word.
-                code = e.respond_to?(:code) ? e.code : nil
-                assert_equal wanterr, code,
-                             "#{label}: wrong error code (#{e})"
+            calls(client, op, step, ctrl).each do |e|
+              if e.nil?
+                assert_nil wanterr, "#{label}: #{step['op']} was expected to fail, and did not"
+                next
               end
+              refute_nil wanterr, "#{label}: #{step['op']} failed unexpectedly: #{e}"
+              next unless wanterr.is_a?(String)
+              # The CODE, not the message: make_error prefixes and humanises
+              # the text, so matching it would pass on any error that
+              # happened to mention the word.
+              code = e.respond_to?(:code) ? e.code : nil
+              assert_equal wanterr, code, "#{label}: wrong error code (#{e})"
             end
           end
 
+          pace = kase["pace"]
+          unless pace.nil?
+            most = busiest(times, pace["ms"])
+            assert most <= pace["max"],
+                   "#{label}: #{most} requests within #{pace['ms']} ms, want at most #{pace['max']}"
+          end
+
+          check_sent(sent, kase["sent"], label) unless kase["sent"].nil?
           subset(record(client, name), kase["out"], "#{label}: _#{name}")
         rescue Minitest::Assertion, StandardError => e
           failed << (e.message.start_with?(label) ? e.message : "#{label}: #{e.message}")

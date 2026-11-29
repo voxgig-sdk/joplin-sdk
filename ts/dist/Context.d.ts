@@ -10,6 +10,7 @@ declare class Context {
     id: string;
     out: Record<string, any>;
     current: WeakMap<String, any>;
+    unexpectedFired: boolean;
     ctrl: Record<string, any>;
     meta: Record<string, any>;
     client: JoplinSDK;
@@ -19,6 +20,7 @@ declare class Context {
     config: Record<string, any>;
     entopts: Record<string, any>;
     options: Record<string, any>;
+    cleancfg?: any;
     opmap: Record<string, Operation>;
     response?: Response;
     result?: Result;

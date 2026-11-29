@@ -1,6 +1,7 @@
 # Tag direct test
 
 import json
+import os
 import pytest
 
 from joplin_sdk.utility.voxgig_struct import voxgig_struct as vs
@@ -33,22 +34,17 @@ class TestTagDirect:
             pytest.skip(_reason or "skipped via sdk-test-control.json")
             return
         if setup["live"]:
-            for _live_key in ["tag01"]:
-                if setup["idmap"].get(_live_key) is None:
-                    runner.live_miss(LIVE_STRICT, f"Live test blocked: needs {_live_key} via JOPLIN_TEST_TAG_ENTID")
-
+            runner.live_pace()
         client = setup["client"]
 
         params = {}
-        if setup["live"]:
-            params["id"] = setup["idmap"].get("tag01")
-        else:
-            params["id"] = "direct01"
+        query = {}
 
         result = client.direct({
-            "path": "tags/{id}/notes",
+            "path": "tags",
             "method": "GET",
             "params": params,
+            "query": query,
         })
         if setup["live"]:
             if not _live_ok(result):
@@ -69,19 +65,16 @@ class TestTagDirect:
             pytest.skip(_reason or "skipped via sdk-test-control.json")
             return
         if setup["live"]:
-            for _live_key in ["tag01"]:
-                if setup["idmap"].get(_live_key) is None:
-                    runner.live_miss(LIVE_STRICT, f"Live test blocked: needs {_live_key} via JOPLIN_TEST_TAG_ENTID")
-
+            runner.live_pace()
         client = setup["client"]
 
         params = {}
         query = {}
         if setup["live"]:
             list_result = client.direct({
-                "path": "tags/{id}/notes",
+                "path": "tags",
                 "method": "GET",
-                "params": {"id": setup["idmap"].get("tag01")},
+                "params": {},
             })
             if not _live_ok(list_result):
                 runner.live_miss(LIVE_STRICT, "Live list discovery failed: " + runner.live_describe(list_result))
@@ -91,9 +84,9 @@ class TestTagDirect:
             if 0 == len(records):
                 runner.live_empty("The account has no tag record to load")
             first = records[0] if isinstance(records[0], dict) else {}
-            if first.get("id", first.get("id")) is None:
+            if first.get("id") is None:
                 runner.live_miss(LIVE_STRICT, "Live load blocked: discovery returned no usable identity")
-            params["id"] = first.get("id", first.get("id"))
+            params["id"] = first.get("id")
             pass
         else:
             params["id"] = "direct01"

@@ -1,12 +1,12 @@
-# Joplin Golang SDK
+# Joplin Go SDK
 
 
 
-The Golang SDK for the Joplin API — an entity-oriented client using standard Go conventions. No generics required; data flows as `map[string]any`.
+The Go SDK for the Joplin API — an entity-oriented client using standard Go conventions. No generics required; data flows as `map[string]any`.
 
 It exposes the API as capitalised, semantic **Entities** — e.g. `client.Folder(nil)` — each with the same small set of operations (`List`, `Load`, `Create`, `Update`, `Remove`) instead of raw URL paths and query strings. You call meaning, not endpoints, which keeps the cognitive load low.
 
-> Also generated from this model: `c`, `go-cli`, `go-mcp`, `lua`, `php`, `py`, `rb`, `ts` — see
+> Other languages, the CLI, and MCP server live alongside this one — see
 > the [top-level README](../README.md).
 
 
@@ -27,10 +27,31 @@ go mod edit -replace github.com/voxgig-sdk/joplin-sdk/go=../joplin-sdk/go
 ```
 
 
+### On Windows
+
+The Makefile's `publish` recipe runs Unix shell commands: on Windows, run
+it from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Joplin Data API SDK for Go to this project.
+Install it with `go get github.com/voxgig-sdk/joplin-sdk/go@latest`. Its test client is `sdk.Test()`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client with my API key.
+```
+
+
 ## Tutorial: your first API call
 
-This tutorial walks through creating a client, listing entities, and
-loading a specific record. The client sends the API key as the `token` query parameter.
+This tutorial walks through creating a client, listing entities, and loading a specific record. The client sends the API key as the `token` query parameter.
 
 ### Quickstart
 
@@ -50,16 +71,19 @@ import (
 )
 
 func main() {
-    client := sdk.NewJoplinSDK(map[string]any{
+    client, err := sdk.NewJoplinSDK(map[string]any{
         "apikey": os.Getenv("JOPLIN_APIKEY"),
     })
-
-    // List folder records — the value is a []any of entities, one per record.
-    folders, err := client.Folder(nil).List(nil, nil)
     if err != nil {
         panic(err)
     }
-    for _, item := range folders.([]any) {
+
+    // List folder records — the value is a []any of entities, one per record.
+    folderList, err := client.Folder(nil).List(nil, nil)
+    if err != nil {
+        panic(err)
+    }
+    for _, item := range folderList.([]any) {
         fmt.Println(item.(sdk.Entity).Data())
     }
 
@@ -109,8 +133,7 @@ names and stores, never values):
 ```json
 { "station": 1,
   "profiles": { "default": {
-    "sdk": { "joplin": {
-      "package": "github.com/voxgig-sdk/joplin-sdk/go" } } } } }
+    "sdk": { "joplin": { } } } } }
 ```
 
 Then get the client where you need it:
@@ -120,13 +143,10 @@ Then get the client where you need it:
 2. `client = station.sdk('joplin')` — built on first ask and cached,
    so the same name returns the same client.
 
-Loading this package is the whole bootstrap: it registers its own
-factory (constructor plus embedded config) with the station library at
-module init, so `station.sdk()` needs no SDK import in application
-code. That is what the `package` key above is for — it names the module
-for station to load, since nothing else in this example would execute
-it. An application that imports this SDK for its types anyway can drop
-the key: that import is itself the bootstrap.
+Loading this package does not register it with the station
+library, so register the factory once at startup —
+`Station.provide('joplin', ...)`, one line — and every other line of
+configuration stays in `station.json`.
 
 A second instance of the same API is one more key — `"joplin$test"`
 beside `"joplin"` — and `station.sdk('joplin$test')` returns it.
@@ -170,19 +190,19 @@ Every entity operation returns `(value, error)`. Check `err` before
 using the value — there is no exception to catch:
 
 ```go
-folders, err := client.Folder(nil).List(nil, nil)
+folderList, err := client.Folder(nil).List(nil, nil)
 if err != nil {
     // handle err
     return
 }
-_ = folders
+_ = folderList
 ```
 
 `Direct` follows the same `(value, error)` convention:
 
 ```go
 result, err := client.Direct(map[string]any{
-    "path":   "/api/resource/{id}",
+    "path":   "/folders/{id}",
     "method": "GET",
     "params": map[string]any{"id": "example_id"},
 })
@@ -201,7 +221,7 @@ For endpoints not covered by entity methods:
 
 ```go
 result, err := client.Direct(map[string]any{
-    "path":   "/api/resource/{id}",
+    "path":   "/folders/{id}",
     "method": "GET",
     "params": map[string]any{"id": "example"},
 })
@@ -219,8 +239,8 @@ if result["ok"] == true {
 
 ```go
 fetchdef, err := client.Prepare(map[string]any{
-    "path":   "/api/resource/{id}",
-    "method": "DELETE",
+    "path":   "/folders/{id}",
+    "method": "GET",
     "params": map[string]any{"id": "example"},
 })
 if err != nil {
@@ -239,14 +259,14 @@ Create a mock client for unit testing — no server required:
 ```go
 client := sdk.Test()
 
-folders, err := client.Folder(nil).List(
+folderList, err := client.Folder(nil).List(
     nil, nil,
 )
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per mock record.
-for _, item := range folders.([]any) {
+for _, item := range folderList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -267,12 +287,15 @@ mockFetch := func(url string, init map[string]any) (map[string]any, error) {
     }, nil
 }
 
-client := sdk.NewJoplinSDK(map[string]any{
+client, err := sdk.NewJoplinSDK(map[string]any{
     "base": "http://localhost:8080",
     "system": map[string]any{
         "fetch": (func(string, map[string]any) (map[string]any, error))(mockFetch),
     },
 })
+if err != nil {
+    panic(err)
+}
 ```
 
 ### Run live tests
@@ -283,6 +306,10 @@ Create a `.env.local` file at the project root:
 JOPLIN_TEST_LIVE=TRUE
 JOPLIN_APIKEY=<your-key>
 ```
+
+Each entity's tests also read `JOPLIN_TEST_<ENTITY>_ENTID`, with the
+entity's name in capitals: a JSON object of the ids of existing records, for
+the tests that do not create their own.
 
 Then run:
 
@@ -296,7 +323,7 @@ cd go && go test ./test/...
 ### NewJoplinSDK
 
 ```go
-func NewJoplinSDK(options map[string]any) *JoplinSDK
+func NewJoplinSDK(options map[string]any) (*JoplinSDK, error)
 ```
 
 Creates a new SDK client.
@@ -307,9 +334,11 @@ Creates a new SDK client.
 | `"base"` | `string` | Base URL of the API server. |
 | `"prefix"` | `string` | URL path prefix prepended to all requests. |
 | `"suffix"` | `string` | URL path suffix appended to all requests. |
+| `"headers"` | `map[string]any` | Headers sent with every request. |
 | `"feature"` | `map[string]any` | Feature activation flags. |
-| `"extend"` | `[]any` | Additional Feature instances to load. |
-| `"system"` | `map[string]any` | System overrides (e.g. custom `"fetch"` function). |
+| `"extend"` | `[]any` | Additional feature instances to load. |
+| `"system"` | `map[string]any` | System overrides, such as a custom fetch function. |
+| `"tls"` | `map[string]any` | Trust for the transport's TLS: `fingerprint`, the server certificate's SHA-256, bare or colon-paired, or `ca`, a PEM trusted as the authority. Verification stays on. |
 
 ### TestSDK
 
@@ -327,13 +356,13 @@ Creates a test-mode client with mock transport. Both arguments may be `nil`.
 | `GetUtility` | `() *Utility` | Copy of the SDK utility object. |
 | `Prepare` | `(fetchargs map[string]any) (map[string]any, error)` | Build an HTTP request definition without sending. |
 | `Direct` | `(fetchargs map[string]any) (map[string]any, error)` | Build and send an HTTP request. |
-| `Folder` | `(data map[string]any) JoplinEntity` | Create a Folder entity instance. |
-| `Note` | `(data map[string]any) JoplinEntity` | Create a Note entity instance. |
-| `Tag` | `(data map[string]any) JoplinEntity` | Create a Tag entity instance. |
+| `Folder` | `(data map[string]any) JoplinEntityBase` | Create a Folder entity instance. |
+| `Note` | `(data map[string]any) JoplinEntityBase` | Create a Note entity instance. |
+| `Tag` | `(data map[string]any) JoplinEntityBase` | Create a Tag entity instance. |
 
-### Entity interface (JoplinEntity)
+### Entity interface (JoplinEntityBase)
 
-All entities implement the `JoplinEntity` interface.
+All entities implement the `JoplinEntityBase` interface.
 
 | Method | Signature | Description |
 | --- | --- | --- |
@@ -383,7 +412,7 @@ Only `Direct()` returns a response envelope — a `map[string]any` with
 | `"user_created_time"` | When the folder was created. |
 | `"user_updated_time"` | When the folder was last updated. |
 
-Operations: Create, List, Load, Remove, Update.
+Operations: List, Load, Create, Update, Remove.
 
 API path: `/folders`
 
@@ -410,7 +439,7 @@ API path: `/folders`
 | `"user_created_time"` | When the note was created. |
 | `"user_updated_time"` | When the note was last updated. |
 
-Operations: Create, List, Load, Remove, Update.
+Operations: List, Load, Create, Update, Remove.
 
 API path: `/notes`
 
@@ -425,7 +454,7 @@ API path: `/notes`
 | `"user_created_time"` | When the tag was created. |
 | `"user_updated_time"` | When the tag was last updated. |
 
-Operations: Create, List, Load, Remove, Update.
+Operations: List, Load, Create, Update, Remove.
 
 API path: `/tags`
 
@@ -474,12 +503,12 @@ fmt.Println(folder.(sdk.Entity).Data()) // the loaded entity's record
 #### Example: List
 
 ```go
-folders, err := client.Folder(nil).List(nil, nil)
+folderList, err := client.Folder(nil).List(nil, nil)
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per record.
-for _, item := range folders.([]any) {
+for _, item := range folderList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -546,12 +575,12 @@ fmt.Println(note.(sdk.Entity).Data()) // the loaded entity's record
 #### Example: List
 
 ```go
-notes, err := client.Note(nil).List(nil, nil)
+noteList, err := client.Note(nil).List(nil, nil)
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per record.
-for _, item := range notes.([]any) {
+for _, item := range noteList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -606,12 +635,12 @@ fmt.Println(tag.(sdk.Entity).Data()) // the loaded entity's record
 #### Example: List
 
 ```go
-tags, err := client.Tag(nil).List(nil, nil)
+tagList, err := client.Tag(nil).List(nil, nil)
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per record.
-for _, item := range tags.([]any) {
+for _, item := range tagList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -629,12 +658,11 @@ fmt.Println(result.(sdk.Entity).Data()) // the created entity's record
 
 ## Features
 
-This SDK ships 9 optional features. Each is **inactive until you
-switch it on**, so an SDK you have not configured behaves exactly as if none of
-them existed — no retries, no cache, no logging, no measurable overhead.
+This SDK ships 9 optional features.
+Each is **inactive until you switch it on**, so an SDK you have not
+configured behaves exactly as if none of them existed, with no measurable overhead.
 
-Activate a feature by name in the client options, alongside the options shown
-above:
+Activate a feature by name in the `feature` client option:
 
 | Feature | What it does |
 |---|---|
@@ -663,6 +691,11 @@ Debug capture.
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
 
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
+
 Set `feature.debug.active` to enable it, then override any of the options above.
 
 ### idempotency
@@ -676,6 +709,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -685,6 +722,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -699,8 +741,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -711,8 +759,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -732,6 +785,11 @@ Retry.
 | `minDelay` | `50` |
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
+
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
 
 Set `feature.retry.active` to enable it, then override any of the options above.
 
@@ -768,6 +826,11 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `entity` | map |
+| `net` | map |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -778,6 +841,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -801,16 +870,12 @@ feature hook before executing:
 PrePoint → PreSpec → PreRequest → PreResponse → PreResult → PreDone
 ```
 
-- **PrePoint**: Resolves which API endpoint to call based on the
-  operation name and entity configuration.
-- **PreSpec**: Builds the HTTP spec — URL, method, headers, body —
-  from the resolved point and the caller's parameters.
-- **PreRequest**: Sends the HTTP request. Features can intercept here
-  to replace the transport (as TestFeature does with mocks).
+- **PrePoint**: Resolves which API endpoint to call based on the operation name and entity configuration.
+- **PreSpec**: Builds the HTTP spec — URL, method, headers, body — from the resolved point and the caller's parameters.
+- **PreRequest**: Sends the HTTP request. Features can intercept here to replace the transport.
 - **PreResponse**: Parses the raw HTTP response.
 - **PreResult**: Extracts the business data from the parsed response.
-- **PreDone**: Final stage before returning to the caller. Entity
-  state (match, data) is updated here.
+- **PreDone**: Final stage before returning to the caller. Entity state (match, data) is updated here.
 
 If any stage errors, the pipeline short-circuits and the error surfaces
 to the caller — see [Error handling](#error-handling) for how that looks
@@ -841,7 +906,9 @@ were added, so later features can override earlier ones.
 
 The Go SDK uses `map[string]any` throughout rather than typed structs.
 This mirrors the dynamic nature of the API and keeps the SDK
-flexible — no code generation is needed when the API schema changes.
+flexible: code that works with the maps needs no regeneration when the
+API schema changes. The typed models in `entity/types.go` follow the
+schema only when the SDK is regenerated.
 
 An operation returns the entity, and its `Data()` returns the record. Use
 `core.ToMapAny()` to safely cast that record, or data nested in it, to
@@ -854,7 +921,7 @@ github.com/voxgig-sdk/joplin-sdk/go/
 ├── joplin.go        # Root package — type aliases and constructors
 ├── core/               # SDK core — client, types, pipeline
 ├── entity/             # Entity implementations
-├── feature/            # Built-in features (Base, Test, Log)
+├── feature/            # Feature implementations
 ├── utility/            # Utility functions and struct library
 └── test/               # Test suites
 ```
@@ -882,7 +949,8 @@ but no stored state.
 ### Direct vs entity access
 
 The entity interface handles URL construction, parameter placement,
-and response parsing automatically. Use it for standard CRUD operations.
+and response parsing automatically. Use it for the operations each
+entity declares.
 
 `Direct()` gives full control over the HTTP request. Use it for
 non-standard endpoints, bulk operations, or any path not modelled as

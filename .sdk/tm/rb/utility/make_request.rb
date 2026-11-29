@@ -25,9 +25,18 @@ module JoplinUtilities
 
     spec.step = "prerequest"
     url = fetchdef["url"] || ""
-    fetched, fetch_err = utility.fetcher.call(ctx, url, fetchdef)
+    signal = ctx.ctrl&.signal
+    if JoplinControl.cancelled?(signal)
+      fetched, fetch_err = nil, true
+    else
+      fetched, fetch_err = utility.fetcher.call(ctx, url, fetchdef)
+    end
 
-    if fetch_err
+    # The transport runs to its end: a request whose signal cancelled
+    # meanwhile is cancelled, whatever the transport returned for it.
+    if JoplinControl.cancelled?(signal)
+      response.err = ctx.make_error("request_aborted", "request aborted")
+    elsif fetch_err
       response.err = fetch_err
     elsif fetched.nil?
       response = JoplinResponse.new({ "err" => ctx.make_error("request_no_response", "response: undefined") })

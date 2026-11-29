@@ -106,7 +106,7 @@ Choose the language already used by your application or service. The clients rep
 | Client | Repository directory | Distribution |
 | --- | --- | --- |
 | C | `c/` | Build from source |
-| Golang | `go/` | Build from source |
+| Go | `go/` | Build from source |
 | Lua | `lua/` | Build from source |
 | PHP | `php/` | Build from source |
 | Python | `py/` | Build from source |

@@ -1,7 +1,7 @@
 
 main: kit: target: go: {
 
-  title: Golang
+  title: Go
   ext: go
   comment: line: "//"
   module: name: 'joplin'
@@ -42,3 +42,6 @@ main: kit: target: go: feature: {
   trim: true
   fullset: ['test/feature_test.go']
 }
+
+
+main: kit: target: go: make: unix: ['publish']

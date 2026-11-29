@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 // Joplin SDK utility: result_body
 
+require_once __DIR__ . '/Media.php';
+
 class JoplinResultBody
 {
     public const PREVIEW_LENGTH = 160;
@@ -13,6 +15,9 @@ class JoplinResultBody
         $result = $ctx->result;
         if ($result && $response && $response->json_func && $response->body) {
             $result->body = ($response->json_func)();
+        }
+        if ($result && $response && is_string($response->body)) {
+            $result->text = $response->body;
         }
         if ($result && $response && $response->unreadable) {
             $sent = null !== $ctx->spec ? $ctx->spec->headers : null;
@@ -28,14 +33,15 @@ class JoplinResultBody
     public static function unreadable(JoplinContext $ctx, int $status, mixed $headers,
         mixed $text, mixed $sent, mixed $failed): mixed
     {
-        $type = self::header($headers, 'content-type');
-        $agent = (string)($ctx->utility->clean)($ctx, self::header($sent, 'user-agent'));
+        $type = JoplinMedia::headerValue($headers, 'content-type');
+        $agent = (string)($ctx->utility->clean)($ctx, JoplinMedia::headerValue($sent, 'user-agent'));
         if ('' === $agent) {
             $agent = 'transport default';
         }
         $detail = "HTTP {$status}, content-type " . ('' === $type ? 'none' : $type) .
             ", user-agent {$agent}";
-        if (null !== $text) {
+        // Only text is quoted: bytes are a file's, by the model or by their type.
+        if (null !== $text && !JoplinMedia::isBinaryResponse($ctx->point, $type)) {
             $detail .= ', body: ' . self::preview($ctx, $text);
         }
 
@@ -58,19 +64,6 @@ class JoplinResultBody
         }
         return $ctx->make_error('response_content_type',
             "response: expected JSON, got {$type} ({$detail})");
-    }
-
-    private static function header(mixed $headers, string $name): string
-    {
-        if (!is_array($headers)) {
-            return '';
-        }
-        foreach ($headers as $key => $val) {
-            if (strtolower((string)$key) === $name) {
-                return (string)$val;
-            }
-        }
-        return '';
     }
 
     // Cleaned whole: a secret the bound would split could leave its prefix.

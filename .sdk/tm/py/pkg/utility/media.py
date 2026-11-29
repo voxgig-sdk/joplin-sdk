@@ -19,6 +19,31 @@ def is_json_media(media):
 
 # The declared JSON type alone, else every declared type in the model's
 # order; None when no success response declares a body.
+# Every response type a point declares, in model order.
+def declared_media(point):
+    res = vs.getprop(point, "response")
+    types = []
+    media = vs.getprop(res, "media")
+    if isinstance(media, str) and media != "":
+        types.append(media)
+    alts = vs.getprop(res, "alternatives")
+    if isinstance(alts, list):
+        for alt in alts:
+            m = vs.getprop(alt, "media")
+            if isinstance(m, str) and m != "":
+                types.append(m)
+    return types
+
+
+# The declared type a call names with ctrl.accept, in its declared spelling.
+def chosen_media(point, accept):
+    want = str(accept).strip().lower()
+    for media in declared_media(point):
+        if want == media.lower():
+            return media
+    return None
+
+
 def accept_of(point):
     res = vs.getprop(point, "response")
     media = vs.getprop(res, "media")
@@ -34,6 +59,30 @@ def accept_of(point):
             if isinstance(m, str) and m != "":
                 types.append(m)
     return ", ".join(types)
+
+
+# A header's value, from a map in any spelling of its name.
+def header_value(headers, name):
+    if not isinstance(headers, dict):
+        return ""
+    for key, val in headers.items():
+        if name == str(key).lower():
+            return str(val)
+    return ""
+
+
+_TEXT_MEDIA = ("json", "xml", "html", "javascript", "ecmascript", "yaml", "urlencoded", "graphql")
+
+
+# A response whose body is bytes: by the model, or by the type it declares.
+# Text is no declared type, text/*, or a structured text format.
+def is_binary_response(point, ctype):
+    response = point.get("response") if isinstance(point, dict) else None
+    if isinstance(response, dict) and response.get("binary") is True:
+        return True
+    media = str(ctype or "").split(";", 1)[0].strip().lower()
+    return not (media == "" or media.startswith("text/")
+                or any(part in media for part in _TEXT_MEDIA))
 
 
 def is_raw_request(point):

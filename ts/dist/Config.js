@@ -60,7 +60,7 @@ class Config {
                 "now": "`$FUNCTION`",
                 "onEntry": "`$FUNCTION`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "none"
         },
         idempotency: {
@@ -82,7 +82,7 @@ class Config {
             "optspec": {
                 "keygen": "`$FUNCTION`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "none"
         },
         metrics: {
@@ -90,9 +90,10 @@ class Config {
                 "active": false
             },
             "optspec": {
-                "now": "`$FUNCTION`"
+                "now": "`$FUNCTION`",
+                "sink": "`$FUNCTION`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "none"
         },
         paging: {
@@ -102,6 +103,7 @@ class Config {
                 "cursorParam": "cursor",
                 "firstVar": "first",
                 "limitParam": "limit",
+                "next": "auto",
                 "pageParam": "page",
                 "startPage": 1
             },
@@ -109,20 +111,20 @@ class Config {
                 "limit": "`$NUMBER`",
                 "ops": "`$LIST`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "none"
         },
         ratelimit: {
             "options": {
                 "active": false,
-                "burst": 5,
                 "rate": 5
             },
             "optspec": {
+                "burst": "`$NUMBER`",
                 "now": "`$FUNCTION`",
                 "sleep": "`$FUNCTION`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "wrap"
         },
         retry: {
@@ -146,7 +148,7 @@ class Config {
                 "jitter": "`$BOOLEAN`",
                 "sleep": "`$FUNCTION`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "wrap"
         },
         station: {
@@ -161,7 +163,7 @@ class Config {
                 "url": ""
             },
             "optspec": {},
-            "strict": false,
+            "strict": true,
             "transport": "wrap"
         },
         test: {
@@ -172,7 +174,7 @@ class Config {
                 "entity": "`$MAP`",
                 "net": "`$MAP`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "base"
         },
         timeout: {
@@ -185,7 +187,7 @@ class Config {
                 "now": "`$FUNCTION`",
                 "setTimer": "`$FUNCTION`"
             },
-            "strict": false,
+            "strict": true,
             "transport": "wrap"
         },
     };
@@ -317,6 +319,9 @@ class Config {
                             ],
                             "rename": {},
                             "transform": {
+                                "page": {
+                                    "more": "`body.has_more`"
+                                },
                                 "req": "`reqdata`",
                                 "res": "`body.items`"
                             },
@@ -364,6 +369,9 @@ class Config {
                             ],
                             "rename": {},
                             "transform": {
+                                "page": {
+                                    "more": "`body.has_more`"
+                                },
                                 "req": "`reqdata`",
                                 "res": "`body.items`"
                             },
@@ -725,6 +733,9 @@ class Config {
                             ],
                             "rename": {},
                             "transform": {
+                                "page": {
+                                    "more": "`body.has_more`"
+                                },
                                 "req": "`reqdata`",
                                 "res": "`body.items`"
                             },
@@ -772,6 +783,9 @@ class Config {
                             ],
                             "rename": {},
                             "transform": {
+                                "page": {
+                                    "more": "`body.has_more`"
+                                },
                                 "req": "`reqdata`",
                                 "res": "`body.items`"
                             },
@@ -1065,6 +1079,9 @@ class Config {
                             ],
                             "rename": {},
                             "transform": {
+                                "page": {
+                                    "more": "`body.has_more`"
+                                },
                                 "req": "`reqdata`",
                                 "res": "`body.items`"
                             },
@@ -1112,6 +1129,9 @@ class Config {
                             ],
                             "rename": {},
                             "transform": {
+                                "page": {
+                                    "more": "`body.has_more`"
+                                },
                                 "req": "`reqdata`",
                                 "res": "`body.items`"
                             },

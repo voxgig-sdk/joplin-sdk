@@ -4,6 +4,11 @@
   ],
   "config": ".sdk/doc/qa/vale.ini",
   "routes": {},
+  "identifiers": [
+    "Folder",
+    "Note",
+    "Tag"
+  ],
   "quoted": {
     "SUMMARY.md": [
       "1 for Markdown, 2 for HTML.",

@@ -4,11 +4,16 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.RAW_BODY = void 0;
 exports.acceptOf = acceptOf;
+exports.chosenMedia = chosenMedia;
+exports.declaredMedia = declaredMedia;
+exports.headerValue = headerValue;
+exports.isBinaryResponse = isBinaryResponse;
 exports.isJsonMedia = isJsonMedia;
 exports.isJsonRequest = isJsonRequest;
 exports.isRawRequest = isRawRequest;
 exports.isRawValue = isRawValue;
 exports.isStream = isStream;
+exports.isTextMedia = isTextMedia;
 exports.mediaHeaders = mediaHeaders;
 exports.rawBody = rawBody;
 exports.readStream = readStream;
@@ -19,7 +24,42 @@ function isJsonMedia(type) {
     const media = String(null == type ? '' : type).split(';')[0].trim().toLowerCase();
     return 'application/json' === media || 'text/json' === media || media.endsWith('+json');
 }
+// A type whose body is text: none declared, text/*, or a structured text
+// format. A body of any other type is bytes, which no message quotes.
+function isTextMedia(type) {
+    const media = String(null == type ? '' : type).split(';')[0].trim().toLowerCase();
+    return '' === media || media.startsWith('text/') ||
+        /json|xml|html|javascript|ecmascript|yaml|urlencoded|graphql/.test(media);
+}
 // The declared JSON type alone, else every declared type in model order; nothing without a body.
+// A response whose body is bytes: by the model, or by the type it declares.
+function isBinaryResponse(point, type) {
+    return true === point?.response?.binary || !isTextMedia(type);
+}
+// A header's value, from a map in any spelling or from a Headers object.
+function headerValue(headers, name) {
+    if ('function' === typeof headers?.get) {
+        return String(headers.get(name) ?? '');
+    }
+    for (const key of Object.keys(headers || {})) {
+        if (name === key.toLowerCase()) {
+            return String(headers[key]);
+        }
+    }
+    return '';
+}
+// Every response type a point declares, in model order.
+function declaredMedia(point) {
+    const res = point?.response;
+    const alts = Array.isArray(res?.alternatives) ? res.alternatives : [];
+    return [res?.media, ...alts.map((alt) => alt?.media)]
+        .filter((media) => 'string' === typeof media && '' !== media);
+}
+// The declared type a call names with ctrl.accept, in its declared spelling.
+function chosenMedia(point, accept) {
+    const want = String(accept).trim().toLowerCase();
+    return declaredMedia(point).find((media) => want === media.toLowerCase());
+}
 function acceptOf(point) {
     const res = point?.response;
     if (null == res || 'string' !== typeof res.media || '' === res.media) {

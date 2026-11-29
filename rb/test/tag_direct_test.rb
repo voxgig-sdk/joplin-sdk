@@ -27,22 +27,17 @@ class TagDirectTest < Minitest::Test
       skip(_reason || "skipped via sdk-test-control.json")
       return
     end
-    if setup[:live]
-      ["tag01"].each do |_live_key|
-        if setup[:idmap][_live_key].nil?
-          Runner.live_miss(LIVE_STRICT, "Live test blocked: needs #{_live_key} via JOPLIN_TEST_TAG_ENTID")
-        end
-      end
-    end
+    Runner.live_pace if setup[:live]
     client = setup[:client]
 
     params = {}
-    params["id"] = setup[:live] ? setup[:idmap]["tag01"] : "direct01"
+    query = {}
 
     result = client.direct({
-      "path" => "tags/{id}/notes",
+      "path" => "tags",
       "method" => "GET",
       "params" => params,
+      "query" => query,
     })
     if setup[:live]
       unless live_ok(result)
@@ -69,22 +64,16 @@ class TagDirectTest < Minitest::Test
       skip(_reason || "skipped via sdk-test-control.json")
       return
     end
-    if setup[:live]
-      ["tag01"].each do |_live_key|
-        if setup[:idmap][_live_key].nil?
-          Runner.live_miss(LIVE_STRICT, "Live test blocked: needs #{_live_key} via JOPLIN_TEST_TAG_ENTID")
-        end
-      end
-    end
+    Runner.live_pace if setup[:live]
     client = setup[:client]
 
     params = {}
     query = {}
     if setup[:live]
       list_result = client.direct({
-        "path" => "tags/{id}/notes",
+        "path" => "tags",
         "method" => "GET",
-        "params" => {"id" => setup[:idmap]["tag01"]},
+        "params" => {},
       })
       unless live_ok(list_result)
         Runner.live_miss(LIVE_STRICT, "Live list discovery failed: " + Runner.live_describe(list_result))
@@ -97,7 +86,7 @@ class TagDirectTest < Minitest::Test
         Runner.live_empty("The account has no tag record to load")
       end
       first = records[0].is_a?(Hash) ? records[0] : {}
-      found = first.fetch("id", first["id"])
+      found = first["id"]
       if found.nil?
         Runner.live_miss(LIVE_STRICT, "Live load blocked: discovery returned no usable identity")
       end

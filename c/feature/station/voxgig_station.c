@@ -1,17 +1,17 @@
 /* voxgig/station - one control surface for outbound integrations (C port).
  *
  * See voxgig_station.h for the scope statement (tier C: solo only,
- * env-only secrets, config in code) and the copy discipline (canonical
- * source: voxgig/station c/src/; vendored copy: sdkgen-station
+ * secrets through sekreto, config in code) and the copy discipline
+ * (canonical source: voxgig/station c/src/; vendored copy: sdkgen-station
  * .sdk/tm/c/feature/station/ - byte-identical, edit HERE first).
  *
  * THIS FILE is the core: the value model and JSON, the canonical
  * serializer, identity, the descriptor normalizer, profile resolution,
- * the event ring, the env-only broker, the instance registry, and the
+ * the event ring, the secret broker, the instance registry, and the
  * declarative front door (design 6), which lives here because it reads
  * the station's own state. The config grammar (4), feature management
- * (8) and the factory table with the ref grammar (6.1/6.2) are the
- * other three sources beside it.
+ * (8), the factory table with the ref grammar (6.1/6.2) and the secret
+ * store the broker asks (5) are the other four sources beside it.
  *
  * Port of the canonical typescript/src sources. Behaviour must match,
  * case for case; the shared conformance corpus (spec/station.json, run
@@ -129,6 +129,7 @@ static const char* const VXSTN_CODES[] = {
   "station_secret_error",
   "station_secret_name",
   "station_host_allow",
+  "station_blocked",
   "station_grant_expired",
   "station_wrap_order",
   "station_protocol",
@@ -770,6 +771,136 @@ vxstn_val* vxstn_parse_json(const char* text, char** errmsg) {
   return out;
 }
 
+static long config_escape(const char* text, size_t n, size_t at) {
+  long unit = 0;
+  size_t k;
+  if (at + 6 > n || '\\' != text[at] || 'u' != text[at + 1]) {
+    return -1;
+  }
+  for (k = at + 2; k < at + 6; k++) {
+    char c = text[k];
+    unit *= 16;
+    if ('0' <= c && c <= '9') {
+      unit += c - '0';
+    } else if ('a' <= c && c <= 'f') {
+      unit += c - 'a' + 10;
+    } else if ('A' <= c && c <= 'F') {
+      unit += c - 'A' + 10;
+    } else {
+      return -1;
+    }
+  }
+  return unit;
+}
+
+static bool high_surrogate(long unit) {
+  return 0xD800 <= unit && unit <= 0xDBFF;
+}
+
+static bool low_surrogate(long unit) {
+  return 0xDC00 <= unit && unit <= 0xDFFF;
+}
+
+/* The first closed string literal holding a \u escape for a surrogate
+   that is not half of an escaped pair: its offset, quotes included, with
+   its length in *len, or -1. Read by byte: no byte of a multibyte
+   character is a quote or a backslash. */
+static long unpaired_surrogate(const char* text, size_t n, size_t* len) {
+  long start = -1;
+  bool unpaired = false;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    char c = text[i];
+    if (-1 == start) {
+      if ('"' == c) {
+        start = (long)i;
+        unpaired = false;
+      }
+    } else if ('"' == c) {
+      if (unpaired) {
+        *len = i + 1 - (size_t)start;
+        return start;
+      }
+      start = -1;
+    } else if ('\\' == c) {
+      long unit = config_escape(text, n, i);
+      if (high_surrogate(unit) && low_surrogate(config_escape(text, n, i + 6))) {
+        i += 11;
+      } else if (high_surrogate(unit) || low_surrogate(unit)) {
+        unpaired = true;
+        i += 5;
+      } else {
+        i++;
+      }
+    }
+  }
+  return -1;
+}
+
+/* RFC 8259 8.1 asks for UTF-8, read strictly: no overlong form, no
+   surrogate, nothing past U+10FFFF. */
+static bool valid_utf8(const char* text, size_t n) {
+  static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+  size_t i = 0;
+  while (i < n) {
+    unsigned char lead = (unsigned char)text[i];
+    size_t more = lead < 0x80 ? 0 : 0xC0 == (lead & 0xE0) ? 1 : 0xE0 == (lead & 0xF0) ? 2
+                : 0xF0 == (lead & 0xF8) ? 3 : 4;
+    uint32_t cp;
+    size_t k;
+    if (4 == more || i + more >= n) {
+      return false;
+    }
+    cp = 0 == more ? lead : (uint32_t)(lead & (0x3F >> more));
+    for (k = 1; k <= more; k++) {
+      unsigned char next = (unsigned char)text[i + k];
+      if (0x80 != (next & 0xC0)) {
+        return false;
+      }
+      cp = (cp << 6) | (next & 0x3F);
+    }
+    if (cp < least[more] || (0xD800 <= cp && 0xDFFF >= cp) || 0x10FFFF < cp) {
+      return false;
+    }
+    i += more + 1;
+  }
+  return true;
+}
+
+vxstn_val* vxstn_parse_config(const char* text, vxstn_error** err) {
+  const char* src = NULL == text ? "" : text;
+  size_t n = strlen(src);
+  size_t len = 0;
+  long at = unpaired_surrogate(src, n, &len);
+  vxstn_val* config = NULL;
+  char* jerr = NULL;
+  vxstn_sb msg;
+
+  if (NULL != err) {
+    *err = NULL;
+  }
+  vxstn_sb_init(&msg);
+  /* A byte order mark is valid UTF-8 and stays in the text, where the
+     JSON parse refuses it. */
+  if (!valid_utf8(src, n)) {
+    vxstn_seterr(err, "station_config_invalid", "station.json is not UTF-8");
+  } else if (-1 != at) {
+    vxstn_sb_put(&msg, "station.json has an unpaired surrogate escape in ");
+    vxstn_sb_putn(&msg, src + at, len);
+    vxstn_seterr(err, "station_config_invalid", msg.buf);
+  } else {
+    config = vxstn_parse_json(src, &jerr);
+    if (NULL == config) {
+      vxstn_sb_put(&msg, "station.json is not valid JSON: ");
+      vxstn_sb_put(&msg, NULL == jerr ? "parse failed" : jerr);
+      vxstn_seterr(err, "station_config_invalid", msg.buf);
+      free(jerr);
+    }
+  }
+  free(msg.buf);
+  return config;
+}
+
 /* =========================================================================
  * Canonical serialization
  * =========================================================================*/
@@ -1002,6 +1133,123 @@ char* vxstn_placeholder(const char* slug) {
   return sb.buf;
 }
 
+static bool unreserved(unsigned char c) {
+  return ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') ||
+         '-' == c || '.' == c || '_' == c || '~' == c;
+}
+
+char* vxstn_encode_query_value(const char* value) {
+  static const char HEX[] = "0123456789ABCDEF";
+  vxstn_sb sb;
+  const unsigned char* p;
+  vxstn_sb_init(&sb);
+  for (p = (const unsigned char*)(NULL == value ? "" : value); *p; p++) {
+    if (unreserved(*p)) {
+      vxstn_sb_putc(&sb, (char)*p);
+    } else {
+      vxstn_sb_putc(&sb, '%');
+      vxstn_sb_putc(&sb, HEX[*p >> 4]);
+      vxstn_sb_putc(&sb, HEX[*p & 0x0F]);
+    }
+  }
+  return sb.buf;
+}
+
+static int hexdigit(char c) {
+  if ('0' <= c && c <= '9') {
+    return c - '0';
+  }
+  if ('a' <= c && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if ('A' <= c && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+/* The length of the placeholder's match at url[at], each character
+ * literal or a %XX escape of it, within url[..end); 0 for no match. */
+static size_t query_match(const char* url, size_t at, size_t end, const char* placeholder) {
+  size_t i = at;
+  const char* ch;
+  for (ch = placeholder; *ch; ch++) {
+    if (i < end && url[i] == *ch) {
+      i++;
+    } else if (i + 3 <= end && '%' == url[i] && 0 <= hexdigit(url[i + 1]) &&
+               0 <= hexdigit(url[i + 2]) &&
+               hexdigit(url[i + 1]) * 16 + hexdigit(url[i + 2]) == (unsigned char)*ch) {
+      i += 3;
+    } else {
+      return 0;
+    }
+  }
+  return i - at;
+}
+
+static char* substitute_query(const char* url, const char* placeholder, const char* value) {
+  const char* q = strchr(url, '?');
+  const char* hash = strchr(url, '#');
+  size_t end;
+  size_t i;
+  char* encoded;
+  vxstn_sb sb;
+
+  if (NULL == q || (NULL != hash && hash < q)) {
+    return vxstn_sdup(url);
+  }
+  end = NULL == hash ? strlen(url) : (size_t)(hash - url);
+  encoded = vxstn_encode_query_value(value);
+  vxstn_sb_init(&sb);
+  vxstn_sb_putn(&sb, url, (size_t)(q - url) + 1);
+  for (i = (size_t)(q - url) + 1; i < end;) {
+    size_t n = query_match(url, i, end, placeholder);
+    if (0 < n) {
+      vxstn_sb_put(&sb, encoded);
+      i += n;
+    } else {
+      vxstn_sb_putc(&sb, url[i]);
+      i++;
+    }
+  }
+  vxstn_sb_put(&sb, url + end);
+  free(encoded);
+  return sb.buf;
+}
+
+vxstn_val* vxstn_substitute(const char* url, const vxstn_val* headers,
+                            const char* placeholder, const char* value) {
+  vxstn_val* out = vxstn_map();
+  vxstn_val* copy = vxstn_map();
+  vxstn_val* sent = val_new(VXSTN_STR);
+  bool active = NULL != placeholder && '\0' != placeholder[0];
+  size_t i;
+
+  if (NULL == url) {
+    url = "";
+  }
+  if (NULL == value) {
+    value = "";
+  }
+  if (vxstn_is_map(headers)) {
+    for (i = 0; i < headers->mlen; i++) {
+      const vxstn_val* hv = headers->vals[i];
+      if (active && vxstn_is_str(hv) && NULL != strstr(hv->str, placeholder)) {
+        vxstn_val* swapped = val_new(VXSTN_STR);
+        swapped->str = replaceall(hv->str, placeholder, value);
+        vxstn_map_set(copy, headers->keys[i], swapped);
+      } else {
+        vxstn_map_set(copy, headers->keys[i], vxstn_clone(hv));
+      }
+    }
+  }
+
+  sent->str = active ? substitute_query(url, placeholder, value) : vxstn_sdup(url);
+  vxstn_map_set(out, "url", sent);
+  vxstn_map_set(out, "headers", copy);
+  return out;
+}
+
 /* =========================================================================
  * Descriptor
  * =========================================================================*/
@@ -1218,25 +1466,24 @@ vxstn_val* vxstn_normalize_descriptor(const vxstn_val* config,
     const vxstn_val* activev = vxstn_getk(fopts, "active");
     const vxstn_val* fdef = vxstn_getk(fdefs, keys[i]);
     const vxstn_val* declared = vxstn_getk(fdef, "options");
+    const vxstn_val* optspec = vxstn_getk(fdef, "optspec");
+    const vxstn_val* strict = vxstn_getk(fdef, "strict");
     const vxstn_val* transport = vxstn_getk(fdef, "transport");
     bool active = NULL != activev && VXSTN_BOOL == activev->kind && activev->b;
     vxstn_map_set(entry, "name", vxstn_str(keys[i]));
     vxstn_map_set(entry, "active", vxstn_bool(active));
 
-    /* Stage 5 (design 7.4): the feature row stops discarding two fields
-       the SDK already embeds. `options` is the feature's own declared
-       key set WITH TYPED DEFAULTS - the schema design 8.5 validates
-       against - and `transport` is the role 8.4 orders by. Both are
-       ADDITIVE, so descriptor v1 consumers are unaffected and the
-       `descriptor` corpus section passes unchanged (its fixtures carry
-       neither).
-
-       `transport` is CARRIED rather than inferred: the obvious signal,
-       an empty `hook: {}`, is wrong for station, which both wraps AND
-       dispatches hooks. Until sdkgen emits it, the role checks degrade
-       to nothing rather than guessing. */
+    /* design 7.4: the row carries the feature's declared schema
+       (`options`, `optspec`, `strict`) and its `transport` role, which
+       is carried rather than inferred. */
     if (vxstn_is_map(declared)) {
       vxstn_map_set(entry, "options", vxstn_clone(declared));
+    }
+    if (vxstn_is_map(optspec)) {
+      vxstn_map_set(entry, "optspec", vxstn_clone(optspec));
+    }
+    if (NULL != strict && VXSTN_BOOL == strict->kind) {
+      vxstn_map_set(entry, "strict", vxstn_bool(strict->b));
     }
     if (NULL != transport) {
       char* role = vxstn_val_to_string(transport);
@@ -1486,7 +1733,7 @@ static int checksecrets(const vxstn_val* sdk, const char* profile_name,
         vxstn_sb_put(&msg, names[i]);
         vxstn_sb_put(&msg,
                "\", so they would share one credential; name it explicitly "
-               "on each, or at the api level to share it deliberately (5.1)");
+               "on each, or at the api level to share it deliberately (§5.1)");
         vxstn_seterr(err, "station_secret_collision", msg.buf);
         free(msg.buf);
         free_keys(names, sdk->mlen);
@@ -1648,21 +1895,24 @@ static void parse_url(const char* fullurl, char** host_out, char** hostname_out,
   while (*auth_end && '/' != *auth_end && '?' != *auth_end && '#' != *auth_end) {
     auth_end++;
   }
-  at = memchr(authority, '@', (size_t)(auth_end - authority));
-  if (NULL != at) {
-    authority = at + 1;
+  /* The host follows the LAST '@', so a raw '@' in a password stays out. */
+  for (at = auth_end; authority < at; at--) {
+    if ('@' == at[-1]) {
+      authority = at;
+      break;
+    }
   }
   alen = (size_t)(auth_end - authority);
 
-  /* The last ':' with only digits (at least one) after it is a port
-   * separator; a ']' first means an ipv6 literal with no port. */
+  /* The last ':' with only digits after it, or none, is a port separator;
+   * a ']' first means an ipv6 literal with no port. */
   colon = NULL;
   {
     size_t i;
     for (i = alen; 0 < i; i--) {
       char c = authority[i - 1];
       if (':' == c) {
-        bool digits = i < alen;
+        bool digits = true;
         size_t j;
         for (j = i; j < alen; j++) {
           if (authority[j] < '0' || '9' < authority[j]) {
@@ -1681,28 +1931,35 @@ static void parse_url(const char* fullurl, char** host_out, char** hostname_out,
     }
   }
 
-  if (NULL != colon && colon + 1 < authority + alen) {
-    size_t hn = (size_t)(colon - authority);
-    const char* port = colon + 1;
-    size_t plen = alen - hn - 1;
+  /* As in URL.host: an ASCII host lower-cased, the port read as a number,
+   * and an empty or default port dropped. */
+  {
+    size_t hn = NULL == colon ? alen : (size_t)(colon - authority);
+    const char* port = NULL == colon ? "" : colon + 1;
+    size_t plen = NULL == colon ? 0 : alen - hn - 1;
     const char* dflt = 0 == strcmp(scheme, "http")
                            ? "80"
                            : (0 == strcmp(scheme, "https") ? "443" : "");
+    size_t i;
+    while (1 < plen && '0' == *port) {
+      port++;
+      plen--;
+    }
     hostname = (char*)malloc(hn + 1);
-    memcpy(hostname, authority, hn);
+    for (i = 0; i < hn; i++) {
+      char c = authority[i];
+      hostname[i] = ('A' <= c && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
     hostname[hn] = '\0';
-    if (strlen(dflt) == plen && 0 == strncmp(port, dflt, plen)) {
+    if (0 == plen || (strlen(dflt) == plen && 0 == strncmp(port, dflt, plen))) {
       host = vxstn_sdup(hostname);
     } else {
-      host = (char*)malloc(alen + 1);
-      memcpy(host, authority, alen);
-      host[alen] = '\0';
+      host = (char*)malloc(hn + plen + 2);
+      memcpy(host, hostname, hn);
+      host[hn] = ':';
+      memcpy(host + hn + 1, port, plen);
+      host[hn + plen + 1] = '\0';
     }
-  } else {
-    hostname = (char*)malloc(alen + 1);
-    memcpy(hostname, authority, alen);
-    hostname[alen] = '\0';
-    host = vxstn_sdup(hostname);
   }
 
   path = auth_end;
@@ -1787,11 +2044,9 @@ static void events_destroy(vxstn_events_buf* eb) {
 /* =========================================================================
  * Secrets: the broker holds resolved values privately - they never
  * enter options, events, or captures; the SDK sees only the
- * placeholder. ENV-ONLY (design station.md 2.2): no sekreto C port
- * exists, so the one provider is the process environment, read directly
- * under envkey(name). No second provider is grown here; other
- * configured provider kinds are reported at open, not silently
- * half-implemented.
+ * placeholder. What it holds comes from the store in
+ * voxgig_station_secrets.c: sekreto's chain, or the environment in a
+ * VXSTN_ENV_ONLY build.
  * =========================================================================*/
 
 typedef struct {
@@ -1806,6 +2061,7 @@ typedef struct {
   size_t ncache;
   char** held; /* every value ever held, for the exact-value scrub */
   size_t nheld;
+  vxstn_store* store;
 } vxstn_broker;
 
 static const char* kv_get(vxstn_kv* kvs, size_t n, const char* slug) {
@@ -1843,19 +2099,15 @@ static void broker_hoist(vxstn_broker* b, const char* slug, const char* value) {
   broker_hold(b, value);
 }
 
-/* Resolve the value for a plugin's secret name. Env-only, and the miss
- * keeps sekreto's meaning (design 5.2): an unset variable is
- * station_secret_no_value; a set-but-empty variable is a present
- * (empty) value, exactly as sekreto's env provider reads it. There is
- * no store that can "fail to answer" here, so station_secret_error is
- * reserved for malformed names. */
+/* Resolve the value for a plugin's secret name, keeping sekreto's
+ * miss-vs-error distinction (design 5.2): a miss is
+ * station_secret_no_value, a store that could not answer is the
+ * station_secret_error the store raised. */
 static const char* broker_value(vxstn_broker* b, const char* slug,
                                 const char* name, vxstn_error** err) {
   const char* override_;
   const char* cached;
-  char* key;
-  const char* env;
-  vxstn_error* kerr = NULL;
+  const char* found;
 
   if (NULL != err) {
     *err = NULL;
@@ -1877,18 +2129,10 @@ static const char* broker_value(vxstn_broker* b, const char* slug,
     return cached;
   }
 
-  key = vxstn_envkey(name, &kerr);
-  if (NULL == key) {
-    if (NULL != err) {
-      *err = kerr;
-    } else {
-      vxstn_error_free(kerr);
-    }
+  if (!vxstn_store_get(b->store, name, &found, err)) {
     return NULL;
   }
-  env = getenv(key);
-  free(key);
-  if (NULL == env) {
+  if (NULL == found) {
     vxstn_sb msg;
     vxstn_sb_init(&msg);
     vxstn_sb_put(&msg, "no store had \"");
@@ -1901,26 +2145,68 @@ static const char* broker_value(vxstn_broker* b, const char* slug,
     return NULL;
   }
 
-  kv_set(&b->cache, &b->ncache, name, env);
-  broker_hold(b, env);
+  kv_set(&b->cache, &b->ncache, name, found);
+  broker_hold(b, found);
   return kv_get(b->cache, b->ncache, name);
+}
+
+/* The furthest end of any form matching at text[at], or `at` for none. */
+static size_t scrub_reach(const char* text, size_t at, char** forms, size_t nforms) {
+  size_t end = at;
+  size_t k;
+  for (k = 0; k < nforms; k++) {
+    size_t len = strlen(forms[k]);
+    if (at + len > end && 0 == strncmp(text + at, forms[k], len)) {
+      end = at + len;
+    }
+  }
+  return end;
 }
 
 /* Exact-value scrub, deliberately WITHOUT sekreto's four-character
  * readability floor (design 7 as revised): on boundaries where the
  * promise is absolute, every held value is scrubbed whatever its
- * length. Owned result. */
+ * length, as is the form a query placement sends. Every form is matched
+ * against the original text and the union of the matches redacted, so no
+ * replacement can hide another form. Owned result. */
 static char* broker_scrub(vxstn_broker* b, const char* text) {
-  char* out = vxstn_sdup(text);
+  char** forms = (char**)malloc((2 * b->nheld + 1) * sizeof(char*));
+  size_t nforms = 0;
+  size_t size = strlen(text);
   size_t i;
+  vxstn_sb sb;
+
   for (i = 0; i < b->nheld; i++) {
     if ('\0' != b->held[i][0]) {
-      char* next = replaceall(out, b->held[i], "[redacted]");
-      free(out);
-      out = next;
+      forms[nforms++] = vxstn_sdup(b->held[i]);
+      forms[nforms++] = vxstn_encode_query_value(b->held[i]);
     }
   }
-  return out;
+
+  vxstn_sb_init(&sb);
+  for (i = 0; i < size;) {
+    size_t stop = scrub_reach(text, i, forms, nforms);
+    size_t j;
+    if (stop == i) {
+      vxstn_sb_putc(&sb, text[i]);
+      i++;
+      continue;
+    }
+    for (j = i + 1; j < stop; j++) {
+      size_t end = scrub_reach(text, j, forms, nforms);
+      if (end > stop) {
+        stop = end;
+      }
+    }
+    vxstn_sb_put(&sb, "[redacted]");
+    i = stop;
+  }
+
+  for (i = 0; i < nforms; i++) {
+    free(forms[i]);
+  }
+  free(forms);
+  return sb.buf;
 }
 
 static void broker_refresh(vxstn_broker* b) {
@@ -1932,6 +2218,7 @@ static void broker_refresh(vxstn_broker* b) {
   free(b->cache);
   b->cache = NULL;
   b->ncache = 0;
+  vxstn_store_refresh(b->store);
 }
 
 static void broker_destroy(vxstn_broker* b) {
@@ -1946,6 +2233,7 @@ static void broker_destroy(vxstn_broker* b) {
     free(b->held[i]);
   }
   free(b->held);
+  vxstn_store_free(b->store);
 }
 
 /* =========================================================================
@@ -2015,6 +2303,10 @@ struct vxstn_station {
   bool require_proxy;
   bool closed;
   int64_t corr_seq;
+  /* Operations PrePoint opened and no terminal stage has closed yet. */
+  int64_t* open_ops;
+  size_t nopen;
+  size_t capopen;
 };
 
 static vxstn_station* AMBIENT = NULL;
@@ -2043,6 +2335,16 @@ static char* opts_key(const vxstn_open_opts* opts) {
     }
     if (opts->no_load) {
       vxstn_map_set(m, "no_load", vxstn_bool(true));
+    }
+    if (0 < opts->plugincount && NULL != opts->plugins) {
+      vxstn_val* plugins = vxstn_list();
+      size_t i;
+      for (i = 0; i < opts->plugincount; i++) {
+        char addr[32];
+        snprintf(addr, sizeof(addr), "%p", opts->plugins[i]);
+        vxstn_list_push(plugins, vxstn_str(addr));
+      }
+      vxstn_map_set(m, "plugins", plugins);
     }
   }
   out = vxstn_canonical(m);
@@ -2087,19 +2389,8 @@ vxstn_station* vxstn_station_new(const vxstn_open_opts* opts, vxstn_error** err)
   }
 
   if (NULL != opts && NULL != opts->config_json) {
-    char* jerr = NULL;
-    config = vxstn_parse_json(opts->config_json, &jerr);
+    config = vxstn_parse_config(opts->config_json, err);
     if (NULL == config) {
-      /* A parse failure is a config error, not a protocol one: the
-         caller wrote a station.json, so say so in the vocabulary the
-         rest of the config surface uses. */
-      vxstn_sb msg;
-      vxstn_sb_init(&msg);
-      vxstn_sb_put(&msg, "config is not valid JSON: ");
-      vxstn_sb_put(&msg, NULL == jerr ? "parse failed" : jerr);
-      vxstn_seterr(err, "station_config_invalid", msg.buf);
-      free(msg.buf);
-      free(jerr);
       return NULL;
     }
 
@@ -2137,7 +2428,13 @@ vxstn_station* vxstn_station_new(const vxstn_open_opts* opts, vxstn_error** err)
   st->profile = vxstn_resolve_profile(config, profile_name, &perr);
   st->raw = config;
   free(profile_name);
-  if (NULL == st->profile) {
+  if (NULL != st->profile) {
+    st->broker.store = vxstn_store_new(vxstn_map_get(st->profile, "providers"),
+                                       NULL == opts ? NULL : opts->plugins,
+                                       NULL == opts ? 0 : opts->plugincount, &perr);
+  }
+  if (NULL == st->profile || NULL == st->broker.store) {
+    vxstn_val_free(st->profile);
     vxstn_val_free(st->raw);
     free(st);
     if (NULL != err) {
@@ -2162,6 +2459,7 @@ vxstn_station* vxstn_station_new(const vxstn_open_opts* opts, vxstn_error** err)
   /* Env-only honesty (design 2.2): a chain naming stores this port
    * cannot reach gets said out loud, once, rather than silently
    * resolving from a weaker store than the profile asked for. */
+#ifdef VXSTN_ENV_ONLY
   {
     const vxstn_val* providers = vxstn_map_get(st->profile, "providers");
     vxstn_sb missing;
@@ -2197,15 +2495,16 @@ vxstn_station* vxstn_station_new(const vxstn_open_opts* opts, vxstn_error** err)
     if (any) {
       vxstn_sb warn;
       vxstn_sb_init(&warn);
-      vxstn_sb_put(&warn, "c station is env-only (no sekreto c port): provider kind(s) [");
+      vxstn_sb_put(&warn, "c station is built env-only: provider kind(s) [");
       vxstn_sb_put(&warn, missing.buf);
       vxstn_sb_put(&warn, "] are not available; secrets are read from the process "
-                    "environment only (design 2.2)");
+                    "environment only (§2.2)");
       vxstn_emit_warn(st, NULL, warn.buf);
       free(warn.buf);
     }
     free(missing.buf);
   }
+#endif
 
   /* design 6.3: an in-code config is repo-scoped by construction - the
      application wrote it - and this tier has NO station.json file
@@ -2262,7 +2561,7 @@ vxstn_station* vxstn_station_new(const vxstn_open_opts* opts, vxstn_error** err)
           vxstn_sb_put(&warn, slug);
           vxstn_sb_put(&warn, "\" must arrive through vxstn_provide() before the "
                               "first vxstn_sdk(); everything else in this config "
-                              "still applies (design 6.3)");
+                              "still applies (§6.3)");
           vxstn_map_set(ev, "t", vxstn_int(vxstn_now_ms()));
           vxstn_map_set(ev, "kind", vxstn_str("station"));
           vxstn_map_set(ev, "plugin", vxstn_str(slug));
@@ -2359,6 +2658,7 @@ void vxstn_station_free(vxstn_station* st) {
     vxstn_val_free(st->descriptors[i].warnings);
   }
   free(st->descriptors);
+  free(st->open_ops);
   free(st);
 }
 
@@ -2452,19 +2752,39 @@ const char* vxstn_declared_ref(vxstn_station* st, const char* name) {
    allowlist came apart in the first place. Borrowed; NULL when neither
    level declares anything. */
 const vxstn_val* vxstn_block_for(vxstn_station* st, const char* name) {
-  const vxstn_val* block;
-  char* api;
   if (NULL == st) {
     return NULL;
   }
-  block = vxstn_getk(vxstn_map_get(st->profile, "sdk"), vxstn_declared_ref(st, name));
+  return vxstn_block_of(st->profile, vxstn_declared_ref(st, name));
+}
+
+const vxstn_val* vxstn_block_of(const vxstn_val* profile, const char* ref) {
+  const vxstn_val* block = vxstn_getk(vxstn_map_get(profile, "sdk"), ref);
+  char* api;
   if (NULL != block) {
     return block;
   }
-  api = vxstn_refapi(name);
-  block = vxstn_getk(vxstn_map_get(st->profile, "api"), api);
+  api = vxstn_refapi(ref);
+  block = vxstn_getk(vxstn_map_get(profile, "api"), api);
   free(api);
   return block;
+}
+
+vxstn_val* vxstn_instance_options(const vxstn_val* block, const vxstn_val* opts) {
+  vxstn_val* out = vxstn_map();
+  const vxstn_val* blockopts = vxstn_getk(block, "options");
+  const vxstn_val* base = vxstn_getk(block, "base");
+  size_t k;
+  for (k = 0; vxstn_is_map(blockopts) && k < blockopts->mlen; k++) {
+    vxstn_map_set(out, blockopts->keys[k], vxstn_clone(blockopts->vals[k]));
+  }
+  if (NULL != base) {
+    vxstn_map_set(out, "base", vxstn_clone(base));
+  }
+  for (k = 0; vxstn_is_map(opts) && k < opts->mlen; k++) {
+    vxstn_map_set(out, opts->keys[k], vxstn_clone(opts->vals[k]));
+  }
+  return out;
 }
 
 bool vxstn_bound(vxstn_station* st, void* client) {
@@ -2649,7 +2969,7 @@ vxstn_binding* vxstn_register(vxstn_station* st, void* client,
     vxstn_sb_put(&msg, "instance \"");
     vxstn_sb_put(&msg, name);
     vxstn_sb_put(&msg, "\" is already registered; binding one client twice is an "
-                       "error (10.2)");
+                       "error (§10.2)");
     vxstn_seterr(err, "station_bound_twice", msg.buf);
     free(msg.buf);
     free(name);
@@ -2760,6 +3080,45 @@ const vxstn_val* vxstn_profile_sdk(vxstn_station* st, const char* name) {
   return vxstn_getk(vxstn_map_get(st->profile, "sdk"), name);
 }
 
+const char* vxstn_mode_refusal(vxstn_station* st, const char* name, char** msg) {
+  const vxstn_val* mode =
+      vxstn_getk(vxstn_getk(vxstn_block_for(st, name), "policy"), "mode");
+  const char* text;
+  const char* code;
+  vxstn_sb sb;
+
+  if (NULL != msg) {
+    *msg = NULL;
+  }
+  if (NULL == mode || VXSTN_NULL == mode->kind || VXSTN_UNDEF == mode->kind) {
+    return NULL;
+  }
+  text = vxstn_is_str(mode) ? mode->str : "";
+  if (vxstn_is_str(mode) && 0 == strcmp(text, "live")) {
+    return NULL;
+  }
+  vxstn_sb_init(&sb);
+  if (0 == strcmp(text, "block")) {
+    code = "station_blocked";
+    vxstn_sb_put(&sb, "egress denied: plugin \"");
+    vxstn_sb_put(&sb, NULL == name ? "" : name);
+    vxstn_sb_put(&sb, "\" is policy mode \"block\", the kill switch (§16)");
+  } else {
+    code = "station_no_proxy";
+    vxstn_sb_put(&sb, "policy mode \"");
+    vxstn_sb_put(&sb, text);
+    vxstn_sb_put(&sb, "\" for plugin \"");
+    vxstn_sb_put(&sb, NULL == name ? "" : name);
+    vxstn_sb_put(&sb, "\" needs an attached proxy, and none is attached");
+  }
+  if (NULL != msg) {
+    *msg = sb.buf;
+  } else {
+    free(sb.buf);
+  }
+  return code;
+}
+
 bool vxstn_host_allowed(vxstn_station* st, const char* name,
                         const char* fullurl, bool* has_policy) {
   /* THROUGH vxstn_block_for, not the sdk map directly: an imperative
@@ -2831,7 +3190,7 @@ void vxstn_hoist(vxstn_station* st, const char* name, const char* value) {
   vxstn_map_set(meta, "warn",
                 vxstn_str("a resident credential was hoisted into the broker and "
                           "replaced by the placeholder; prefer configuring the "
-                          "secret name and letting the environment resolve it"));
+                          "secret name and letting sekreto resolve it"));
   station_event(st, "station", name, meta);
 }
 
@@ -2839,7 +3198,35 @@ char* vxstn_next_corr(vxstn_station* st) {
   vxstn_sb sb;
   vxstn_sb_init(&sb);
   vxstn_sb_putf(&sb, "c%lld", (long long)(NULL == st ? 0 : ++st->corr_seq));
+  if (NULL != st) {
+    if (st->nopen == st->capopen) {
+      st->capopen = 0 == st->capopen ? 8 : 2 * st->capopen;
+      st->open_ops = (int64_t*)realloc(st->open_ops, st->capopen * sizeof(int64_t));
+    }
+    st->open_ops[st->nopen++] = st->corr_seq;
+  }
   return sb.buf;
+}
+
+/* True once for a correlation vxstn_next_corr opened, which it closes. */
+static bool op_close(vxstn_station* st, const char* corr) {
+  char* end = NULL;
+  long long seq;
+  size_t i;
+  if (NULL == corr || 'c' != corr[0]) {
+    return false;
+  }
+  seq = strtoll(corr + 1, &end, 10);
+  if (end == corr + 1 || '\0' != *end) {
+    return false;
+  }
+  for (i = 0; i < st->nopen; i++) {
+    if (st->open_ops[i] == seq) {
+      st->open_ops[i] = st->open_ops[--st->nopen];
+      return true;
+    }
+  }
+  return false;
 }
 
 const char* vxstn_outcome(bool has_result, bool has_err, bool ok) {
@@ -2986,7 +3373,7 @@ void vxstn_emit_op(vxstn_station* st, const char* slug, const char* corr,
                    int64_t duration_ms) {
   vxstn_val* ev;
   vxstn_val* opv;
-  if (NULL == st) {
+  if (NULL == st || !op_close(st, corr)) {
     return;
   }
   ev = vxstn_map();
@@ -3076,8 +3463,10 @@ vxstn_val* vxstn_status(vxstn_station* st) {
   vxstn_map_set(events, "buffered", vxstn_int(NULL == st ? 0 : (int64_t)st->events.len));
   vxstn_map_set(events, "dropped", vxstn_int(NULL == st ? 0 : st->events.drops));
   vxstn_map_set(out, "events", events);
+#ifdef VXSTN_ENV_ONLY
   /* Env-only, stated where an operator will read it (design 2.2). */
   vxstn_map_set(out, "secrets", vxstn_str("env-only"));
+#endif
   return out;
 }
 
@@ -3222,21 +3611,149 @@ static void client_set(vxstn_station* st, const char* name, void* client) {
    holds JSON and not pointers: the generated station feature binds to
    the ambient instance (vxstn_current) or to a handle the host gave it,
    which is what design 3.1 already says about C. Owned. */
+/* The ref a caller names before construction: an explicit instance, or
+   an `as` that is a full ref. A bare tag needs the SDK's api, and an
+   invalid name is left for registration to refuse. Owned, or NULL. */
+static char* named_ref(const char* instance, const vxstn_val* extra, const vxstn_val* entry) {
+  const char* top = vxstn_strval(vxstn_getk(extra, "instance"));
+  const char* given = vxstn_strval(vxstn_getk(entry, "instance"));
+  const char* as = vxstn_strval(vxstn_getk(extra, "as"));
+  const char* name = NULL;
+  vxstn_error* err = NULL;
+  char* ref;
+  if ('\0' == as[0]) {
+    as = vxstn_strval(vxstn_getk(entry, "as"));
+  }
+  if (NULL != instance && '\0' != instance[0]) {
+    name = instance;
+  } else if ('\0' != top[0]) {
+    name = top;
+  } else if ('\0' != given[0]) {
+    name = given;
+  } else if (NULL != strchr(as, '$')) {
+    name = as;
+  }
+  if (NULL == name) {
+    return NULL;
+  }
+  ref = vxstn_check_ref(name, &err);
+  vxstn_error_free(err);
+  return ref;
+}
+
+/* An entry of sdkgen's ordered list form of options.feature, by name. */
+static bool feature_named(const vxstn_val* item, const char* name) {
+  return vxstn_is_map(item) && 0 == strcmp(name, vxstn_strval(vxstn_map_get(item, "name")));
+}
+
+/* The caller's station entry, from either form of options.feature.
+   Borrowed. */
+static const vxstn_val* station_entry_of(const vxstn_val* feature) {
+  size_t i;
+  for (i = 0; vxstn_is_list(feature) && i < feature->len; i++) {
+    if (feature_named(feature->items[i], "station")) {
+      return feature->items[i];
+    }
+  }
+  return vxstn_is_map(feature) ? vxstn_getk(feature, "station") : NULL;
+}
+
+/* sdkgen's ordered list form of options.feature, or a map, as a map
+   without the entry named `skip`. Owned. */
+static vxstn_val* feature_map_without(const vxstn_val* feature, const char* skip) {
+  vxstn_val* out = vxstn_map();
+  size_t i, k;
+  for (k = 0; vxstn_is_map(feature) && k < feature->mlen; k++) {
+    if (0 != strcmp(skip, feature->keys[k])) {
+      vxstn_map_set(out, feature->keys[k], vxstn_clone(feature->vals[k]));
+    }
+  }
+  for (i = 0; vxstn_is_list(feature) && i < feature->len; i++) {
+    const vxstn_val* item = feature->items[i];
+    const char* name = vxstn_strval(vxstn_map_get(item, "name"));
+    vxstn_val* entry;
+    if (!vxstn_is_map(item) || '\0' == name[0] || 0 == strcmp(skip, name)) {
+      continue;
+    }
+    entry = vxstn_map();
+    for (k = 0; k < item->mlen; k++) {
+      if (0 != strcmp("name", item->keys[k])) {
+        vxstn_map_set(entry, item->keys[k], vxstn_clone(item->vals[k]));
+      }
+    }
+    vxstn_map_set(out, name, entry);
+  }
+  return out;
+}
+
+/* A list is init order as given, so station takes its pinned place
+   itself: right after test, or first. Takes entry; owned. */
+static vxstn_val* with_station(const vxstn_val* feature, vxstn_val* entry) {
+  vxstn_val* out;
+  vxstn_val* named;
+  size_t i, k, seen = 0, at = 0;
+
+  if (!vxstn_is_list(feature)) {
+    out = vxstn_is_map(feature) ? vxstn_clone(feature) : vxstn_map();
+    vxstn_map_set(out, "station", entry);
+    return out;
+  }
+  for (i = 0; 0 == at && i < feature->len; i++) {
+    if (!feature_named(feature->items[i], "station")) {
+      seen++;
+      at = feature_named(feature->items[i], "test") ? seen : 0;
+    }
+  }
+  named = vxstn_map();
+  vxstn_map_set(named, "name", vxstn_str("station"));
+  for (k = 0; k < entry->mlen; k++) {
+    if (0 != strcmp("name", entry->keys[k])) {
+      vxstn_map_set(named, entry->keys[k], vxstn_clone(entry->vals[k]));
+    }
+  }
+  vxstn_val_free(entry);
+
+  out = vxstn_list();
+  if (0 == at) {
+    vxstn_list_push(out, named);
+  }
+  for (i = 0, seen = 0; i < feature->len; i++) {
+    if (!feature_named(feature->items[i], "station")) {
+      vxstn_list_push(out, vxstn_clone(feature->items[i]));
+      if (++seen == at) {
+        vxstn_list_push(out, named);
+      }
+    }
+  }
+  return out;
+}
+
 vxstn_val* vxstn_options(vxstn_station* st, const char* instance,
                          const vxstn_val* extra) {
-  vxstn_val* out = vxstn_is_map(extra) ? vxstn_clone(extra) : vxstn_map();
   const vxstn_val* infeature = vxstn_getk(extra, "feature");
-  vxstn_val* fmap = vxstn_is_map(infeature) ? vxstn_clone(infeature) : vxstn_map();
-  const vxstn_val* prior = vxstn_getk(fmap, "station");
+  const vxstn_val* prior = station_entry_of(infeature);
+  char* ref = NULL == st ? NULL : named_ref(instance, extra, prior);
+  vxstn_val* given = vxstn_map();
+  vxstn_val* out;
   vxstn_val* entry = vxstn_is_map(prior) ? vxstn_clone(prior) : vxstn_map();
-  (void)st;
+  size_t k;
+
+  for (k = 0; vxstn_is_map(extra) && k < extra->mlen; k++) {
+    if (0 == strcmp("as", extra->keys[k]) || 0 == strcmp("instance", extra->keys[k])) {
+      vxstn_map_set(entry, extra->keys[k], vxstn_clone(extra->vals[k]));
+    } else {
+      vxstn_map_set(given, extra->keys[k], vxstn_clone(extra->vals[k]));
+    }
+  }
+  out = NULL != ref ? vxstn_instance_options(vxstn_block_for(st, ref), given) : vxstn_clone(given);
+  vxstn_val_free(given);
+  free(ref);
 
   vxstn_map_set(entry, "active", vxstn_bool(true));
   if (NULL != instance && '\0' != instance[0]) {
     vxstn_map_set(entry, "instance", vxstn_str(instance));
   }
-  vxstn_map_set(fmap, "station", entry);
-  vxstn_map_set(out, "feature", fmap);
+  vxstn_map_set(out, "feature", with_station(infeature, entry));
   return out;
 }
 
@@ -3615,7 +4132,7 @@ const vxstn_factory* vxstn_resolve_factory(vxstn_station* st, const char* api,
   vxstn_sb_put(&msg, "\", ...) before the first vxstn_sdk() - the c port has no "
                      "runtime module loading, so `api.");
   vxstn_sb_put(&msg, NULL == api ? "" : api);
-  vxstn_sb_put(&msg, ".package` is not honoured here (design 6.3)");
+  vxstn_sb_put(&msg, ".package` is not honoured here (§6.3)");
   vxstn_seterr(err, "station_no_factory", msg.buf);
   free(msg.buf);
   return NULL;
@@ -3633,9 +4150,10 @@ static void* build(vxstn_station* st, const char* name, const char* as,
   vxstn_val* faults;
   vxstn_val* ordered;
   vxstn_val* composed;
-  vxstn_val* fmap;
+  vxstn_val* feature;
   vxstn_val* opts;
   vxstn_val* options;
+  const vxstn_val* given;
   char* api;
   void* client;
   size_t i;
@@ -3717,14 +4235,25 @@ static void* build(vxstn_station* st, const char* name, const char* as,
   }
   vxstn_val_free(faults);
 
-  /* design 8.4: compose the merged map into the ORDERED form and hand
-     it to the constructor. Station's own entry is composed AFTER the
-     user merge and always wins, which is why `station` is dropped here
-     and re-added by vxstn_options: a config file that can switch off
-     the component reading it is not a surface, it is a trap.
-     feature.station is already station_feature_reserved at validation,
-     so this is the second half of one rule rather than a second rule. */
-  ordered = vxstn_resolve_order(vxstn_map_get(resolved, "merged"), err);
+  /* design 8.4: compose the merged features into the ORDERED ARRAY FORM
+     and hand it to the constructor; a generated make_options sorts a map
+     by name. Per-call features are the last source of the 8.3 merge (3.3
+     step 9), so the resolver orders them with the rest. Station's own
+     entry is composed AFTER the user merge and always wins, which is why
+     `station` is dropped here and re-added by vxstn_options: a config
+     file that can switch off the component reading it is not a surface,
+     it is a trap. A caller's own per-call entry rides through. */
+  given = vxstn_getk(overrides, "feature");
+  {
+    vxstn_val* sources = vxstn_list();
+    vxstn_val* merged;
+    vxstn_list_push(sources, vxstn_clone(vxstn_map_get(resolved, "merged")));
+    vxstn_list_push(sources, feature_map_without(given, "station"));
+    merged = vxstn_merge_features(sources);
+    vxstn_val_free(sources);
+    ordered = vxstn_resolve_order(merged, err);
+    vxstn_val_free(merged);
+  }
   if (NULL == ordered) {
     vxstn_val_free(resolved);
     return NULL;
@@ -3732,50 +4261,21 @@ static void* build(vxstn_station* st, const char* name, const char* as,
   composed = vxstn_compose_features(ordered);
   vxstn_val_free(ordered);
 
-  fmap = vxstn_map();
+  feature = vxstn_list();
   for (i = 0; i < composed->len; i++) {
-    const vxstn_val* row = composed->items[i];
-    const char* fname = vxstn_strval(vxstn_map_get(row, "name"));
-    vxstn_val* body = vxstn_map();
-    size_t k;
-    if (0 == strcmp("station", fname)) {
-      continue;
+    if (!feature_named(composed->items[i], "station")) {
+      vxstn_list_push(feature, vxstn_clone(composed->items[i]));
     }
-    for (k = 0; k < row->mlen; k++) {
-      if (0 == strcmp("name", row->keys[k])) {
-        continue;
-      }
-      vxstn_map_set(body, row->keys[k], vxstn_clone(row->vals[k]));
-    }
-    vxstn_map_set(fmap, fname, body);
   }
   vxstn_val_free(composed);
-
-  opts = vxstn_map();
-  {
-    const vxstn_val* blockopts = vxstn_getk(block, "options");
-    const vxstn_val* base = vxstn_getk(block, "base");
-    size_t k;
-    for (k = 0; vxstn_is_map(blockopts) && k < blockopts->mlen; k++) {
-      vxstn_map_set(opts, blockopts->keys[k], vxstn_clone(blockopts->vals[k]));
-    }
-    if (NULL != base) {
-      vxstn_map_set(opts, "base", vxstn_clone(base));
-    }
-    for (k = 0; vxstn_is_map(overrides) && k < overrides->mlen; k++) {
-      if (0 == strcmp("feature", overrides->keys[k])) {
-        continue;
-      }
-      vxstn_map_set(opts, overrides->keys[k], vxstn_clone(overrides->vals[k]));
-    }
-    {
-      const vxstn_val* overfeature = vxstn_getk(overrides, "feature");
-      for (k = 0; vxstn_is_map(overfeature) && k < overfeature->mlen; k++) {
-        vxstn_map_set(fmap, overfeature->keys[k], vxstn_clone(overfeature->vals[k]));
-      }
-    }
-    vxstn_map_set(opts, "feature", fmap);
+  if (vxstn_is_map(station_entry_of(given))) {
+    vxstn_val* own = vxstn_clone(station_entry_of(given));
+    vxstn_map_set(own, "name", vxstn_str("station"));
+    vxstn_list_push(feature, own);
   }
+
+  opts = vxstn_instance_options(block, overrides);
+  vxstn_map_set(opts, "feature", feature);
 
   /* THE ALIAS IS RECORDED, NOT THE FIELDS (design 5.3). Carrying the
      declared `secret` through the feature options and stopping there

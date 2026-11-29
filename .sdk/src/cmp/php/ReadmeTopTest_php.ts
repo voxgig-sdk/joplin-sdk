@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, opRequestShape, phpEntityAccessor, seededList, litPair } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, phpEntityAccessor, seededList, litPair, matchExampleItems, requestExampleItems, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -43,8 +43,7 @@ const ReadmeTopTest = cmp(function ReadmeTopTest(props: any) {
     } else if (isMatchOp) {
       // Every REQUIRED match key (id first, then parent path params like
       // page_id) — the same shape the runtime resolves path params from.
-      const items = opRequestShape(exampleEntity, primaryOp).items
-        .filter((it: any) => !it.optional || it.name === idF)
+      const items = matchExampleItems(exampleEntity, primaryOp, idF)
         .sort((a: any, b: any) =>
           (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
       callArg = 0 < items.length
@@ -52,7 +51,7 @@ const ReadmeTopTest = cmp(function ReadmeTopTest(props: any) {
           litPair('php', it.name, it.name === idF ? '"test01"' : phpLit(it.type))).join(', ')}]`
         : ''
     } else if ('create' === primaryOp || 'update' === primaryOp || 'patch' === primaryOp) {
-      const items = opRequestShape(exampleEntity, primaryOp).items
+      const items = requestExampleItems(exampleEntity, primaryOp)
         .filter((it: any) => it.name !== idF && it.name !== 'id')
       const required = items.filter((it: any) => !it.optional)
       const chosen = required.length ? required : items.slice(0, 3)
@@ -60,7 +59,7 @@ const ReadmeTopTest = cmp(function ReadmeTopTest(props: any) {
     }
     // A list result is an array — name the variable accordingly. The fixture
     // key is the model name, which the mock looks the entity up by.
-    const eVar = ename + ('list' === primaryOp ? 's' : '')
+    const eVar = 'list' === primaryOp ? entityListVar(ename, 'php') : ename
     Content(`\`\`\`php
 // Seed fixture data so offline calls resolve without a live server.
 $client = ${model.const.Name}SDK::test([

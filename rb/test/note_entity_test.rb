@@ -5,7 +5,7 @@ require "json"
 require_relative "../Joplin_sdk"
 require_relative "runner"
 
-class NoteEntityTest < Minitest::Test
+class Joplin::NoteEntityTest < Minitest::Test
   # main.kit.test.live.strict is true (the default is true): a live
   # request that fails, or a live test missing an input it needs,
   # fails the test.
@@ -36,7 +36,7 @@ class NoteEntityTest < Minitest::Test
     end
   end
 
-  # Feature #4: the entity stream(action, ...) method runs the op pipeline and
+  # The entity stream(action, ...) method runs the op pipeline and
   # returns an Enumerator over result items. With the streaming feature active
   # it yields the feature's incremental output; otherwise it falls back to the
   # materialised list so stream always yields.
@@ -134,6 +134,20 @@ class NoteEntityTest < Minitest::Test
     assert_operator hook.unexpected, :>, fired
   end
 
+  def test_validate_list_response
+    cfg = JoplinConfig.shared_config
+    unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
+      skip("feature not present in this SDK: validate")
+    end
+    opts = { "feature" => { "validate" => { "active" => true, "request" => false, "response" => true } } }
+    listed = JoplinSDK.test({ "entity" => { "note" => { "v1" => {  } } } }, opts).Note(nil).list(nil, nil)
+    assert_equal ["v1"], listed.map { |ent| ent.data_get["id"] }
+    err = assert_raises(StandardError) do
+      JoplinSDK.test({ "entity" => { "note" => { "v1" => { "altitude" => "x" } } } }, opts).Note(nil).list(nil, nil)
+    end
+    assert_equal "validate_failed", err.code
+  end
+
   def test_validate
     cfg = JoplinConfig.shared_config
     unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
@@ -157,8 +171,52 @@ class NoteEntityTest < Minitest::Test
         return
       end
     end
+    if setup[:live] && ENV["VOXGIG_GETONLY_GUARD"] == "TRUE"
+      puts "LIVE STEP {\"id\":\"note.create.0\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs POST /notes\"}"
+      puts "LIVE STEP {\"id\":\"note.update.2\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs PUT /notes/{id}\"}"
+      puts "LIVE STEP {\"id\":\"note.remove.4\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs DELETE /notes/{id}\"}"
+      puts "LIVE STEP {\"id\":\"note.list.5\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: checks a removal this run does not make\"}"
+    client = setup[:client]
+    if setup[:live]
+      _live_id = setup[:synthetic_only] ? nil : setup[:idmap]["note01"]
+      Runner.live_pace
+      Runner.live_existing(setup, LIVE_STRICT, "note", "id", _live_id) do
+        client.Note(nil).list({}, nil)
+      end
+    end
+
+    # Bootstrap entity data from existing test data.
+    note_ref01_data_raw = Vs.items(Helpers.to_map(
+      Vs.getpath(setup[:data], "existing.note")))
+    note_ref01_data = nil
+    if note_ref01_data_raw.length > 0
+      note_ref01_data = Helpers.to_map(note_ref01_data_raw[0][1])
+    end
+
+    Runner.live_pace if setup[:live]
+    # LIST
+    note_ref01_ent = client.Note(nil)
+    note_ref01_match = {}
+
+    note_ref01_list_result = note_ref01_ent.list(note_ref01_match, nil)
+    assert note_ref01_list_result.is_a?(Array)
+
+    Runner.live_pace if setup[:live]
+    # LOAD
+    note_ref01_match_dt0 = {
+      "id" => note_ref01_data["id"],
+    }
+    note_ref01_data_dt0_loaded = note_ref01_ent.load(note_ref01_match_dt0, nil)
+    note_ref01_data_dt0_load_result = Helpers.to_map(note_ref01_data_dt0_loaded.respond_to?(:data_get) ? note_ref01_data_dt0_loaded.data_get : note_ref01_data_dt0_loaded)
+    assert !note_ref01_data_dt0_load_result.nil?
+    assert Runner.live_same_id(note_ref01_data_dt0_load_result["id"], note_ref01_data["id"])
+
+      return
+    end
+
     client = setup[:client]
 
+    Runner.live_pace if setup[:live]
     # CREATE
     note_ref01_ent = client.Note(nil)
     note_ref01_data = Helpers.to_map(Vs.getprop(
@@ -169,6 +227,7 @@ class NoteEntityTest < Minitest::Test
     assert !note_ref01_data.nil?
     assert !note_ref01_data["id"].nil?
 
+    Runner.live_pace if setup[:live]
     # LIST
     note_ref01_match = {}
 
@@ -180,6 +239,7 @@ class NoteEntityTest < Minitest::Test
       { "id" => note_ref01_data["id"] })
     assert !Vs.isempty(found_item)
 
+    Runner.live_pace if setup[:live]
     # UPDATE
     note_ref01_data_up0_up = {
       "id" => note_ref01_data["id"],
@@ -192,9 +252,10 @@ class NoteEntityTest < Minitest::Test
     note_ref01_resdata_up0_result = note_ref01_ent.update(note_ref01_data_up0_up, nil)
     note_ref01_resdata_up0 = Helpers.to_map(note_ref01_resdata_up0_result.respond_to?(:data_get) ? note_ref01_resdata_up0_result.data_get : note_ref01_resdata_up0_result)
     assert !note_ref01_resdata_up0.nil?
-    assert_equal note_ref01_resdata_up0["id"], note_ref01_data_up0_up["id"]
+    assert Runner.live_same_id(note_ref01_resdata_up0["id"], note_ref01_data_up0_up["id"])
     assert_equal note_ref01_resdata_up0[note_ref01_markdef_up0_name], note_ref01_markdef_up0_value
 
+    Runner.live_pace if setup[:live]
     # LOAD
     note_ref01_match_dt0 = {
       "id" => note_ref01_data["id"],
@@ -202,14 +263,16 @@ class NoteEntityTest < Minitest::Test
     note_ref01_data_dt0_loaded = note_ref01_ent.load(note_ref01_match_dt0, nil)
     note_ref01_data_dt0_load_result = Helpers.to_map(note_ref01_data_dt0_loaded.respond_to?(:data_get) ? note_ref01_data_dt0_loaded.data_get : note_ref01_data_dt0_loaded)
     assert !note_ref01_data_dt0_load_result.nil?
-    assert_equal note_ref01_data_dt0_load_result["id"], note_ref01_data["id"]
+    assert Runner.live_same_id(note_ref01_data_dt0_load_result["id"], note_ref01_data["id"])
 
+    Runner.live_pace if setup[:live]
     # REMOVE
     note_ref01_match_rm0 = {
       "id" => note_ref01_data["id"],
     }
     note_ref01_ent.remove(note_ref01_match_rm0, nil)
 
+    Runner.live_pace if setup[:live]
     # LIST
     note_ref01_match_rt0 = {}
 

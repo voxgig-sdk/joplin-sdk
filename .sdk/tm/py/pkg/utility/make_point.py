@@ -56,6 +56,20 @@ def _unfilled(ctx, point):
     return missing
 
 
+# The fields the points' select.exist lists that neither the call nor the
+# entity holds, each named once.
+def _absent(reqselector, selector, points):
+    missing = []
+    for cand in points:
+        exist = vs.getprop(vs.getprop(cand, "select"), "exist")
+        for key in (exist if isinstance(exist, list) else []):
+            key = str(key)
+            if vs.getprop(reqselector, key) is None and vs.getprop(selector, key) is None \
+                    and key not in missing:
+                missing.append(key)
+    return missing
+
+
 def make_point_util(ctx):
     pre = ctx.out.get("point")
     if pre is not None:
@@ -80,16 +94,20 @@ def make_point_util(ctx):
         return None, ctx.make_error("point_no_points",
             'Operation "' + op.name + '" has no endpoint definitions.')
 
-    if len(op.points) == 1:
+    if op.input == "data":
+        reqselector = ctx.reqdata
+        selector = ctx.data
+    else:
+        reqselector = ctx.reqmatch
+        selector = ctx.match
+
+    # A lone point still needs the call's action to agree with its own; the
+    # selection below refuses a mismatch either way.
+    if len(op.points) == 1 and \
+            vs.getprop(reqselector, "$action") == \
+            vs.getprop(vs.getprop(op.points[0], "select"), "$action"):
         ctx.point = op.points[0]
     else:
-        if op.input == "data":
-            reqselector = ctx.reqdata
-            selector = ctx.data
-        else:
-            reqselector = ctx.reqmatch
-            selector = ctx.match
-
         point = None
         matched = False
         for i in range(len(op.points)):
@@ -132,9 +150,16 @@ def make_point_util(ctx):
             req_action = vs.getprop(reqselector, "$action") \
                 if reqselector is not None else None
             if req_action is not None:
-                return None, ctx.make_error("point_action_invalid",
-                    'Operation "' + op.name + '" action "' +
-                    vs.stringify(req_action) + '" is not valid.')
+                acting = [cand for cand in op.points
+                          if req_action == vs.getprop(vs.getprop(cand, "select"), "$action")]
+                if 0 == len(acting):
+                    return None, ctx.make_error("point_action_invalid",
+                        'Operation "' + op.name + '" action "' +
+                        vs.stringify(req_action) + '" is not valid.')
+                return None, ctx.make_error("point_no_match",
+                    'Operation "' + op.name + '" action "' + vs.stringify(req_action) +
+                    '" has no endpoint whose required fields are all given (missing: ' +
+                    ", ".join(_absent(reqselector, selector, acting)) + ').')
 
             # A call without an action falls back to a point without one, as
             # generation does, and only to a route the call can fill.

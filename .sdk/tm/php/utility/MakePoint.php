@@ -53,12 +53,17 @@ class JoplinMakePoint
                 "Operation \"{$op->name}\" has no endpoint definitions.")];
         }
 
-        if (count($op->points) === 1) {
+        $reqselector = $op->input === 'data' ? $ctx->reqdata : $ctx->reqmatch;
+        $selector = $op->input === 'data' ? $ctx->data : $ctx->match;
+
+        // A lone point still needs the call's action to agree with its own;
+        // the selection below refuses a mismatch either way.
+        if (count($op->points) === 1 &&
+            \Voxgig\Struct\Struct::getprop($reqselector, '$action') ===
+            \Voxgig\Struct\Struct::getprop(
+                \Voxgig\Struct\Struct::getprop($op->points[0], 'select'), '$action')) {
             $ctx->point = $op->points[0];
         } else {
-            $reqselector = $op->input === 'data' ? $ctx->reqdata : $ctx->reqmatch;
-            $selector = $op->input === 'data' ? $ctx->data : $ctx->match;
-
             $point = null;
             $matched = false;
             foreach ($op->points as $p) {
@@ -108,6 +113,29 @@ class JoplinMakePoint
                 // fallback lands on the action point itself.
                 $unmatched_action = $reqselector
                     ? \Voxgig\Struct\Struct::getprop($reqselector, '$action') : null;
+                $acting = null === $unmatched_action ? [] : array_values(array_filter($op->points,
+                    fn($cand) => $unmatched_action === \Voxgig\Struct\Struct::getprop(
+                        \Voxgig\Struct\Struct::getprop($cand, 'select'), '$action')));
+                if (0 < count($acting)) {
+                    $missing = [];
+                    foreach ($acting as $cand) {
+                        $exist = \Voxgig\Struct\Struct::getprop(
+                            \Voxgig\Struct\Struct::getprop($cand, 'select'), 'exist');
+                        foreach (is_array($exist) ? $exist : [] as $ek) {
+                            $key = (string)$ek;
+                            if (null === \Voxgig\Struct\Struct::getprop($reqselector, $key) &&
+                                null === \Voxgig\Struct\Struct::getprop($selector, $key) &&
+                                !in_array($key, $missing, true)) {
+                                $missing[] = $key;
+                            }
+                        }
+                    }
+                    return [null, $ctx->make_error('point_no_match',
+                        "Operation \"{$op->name}\" action \"" .
+                        \Voxgig\Struct\Struct::stringify($unmatched_action) .
+                        '" has no endpoint whose required fields are all given (missing: ' .
+                        implode(', ', $missing) . ').')];
+                }
                 if (null !== $unmatched_action) {
                     return [null, $ctx->make_error('point_action_invalid',
                         "Operation \"{$op->name}\" action \"" .

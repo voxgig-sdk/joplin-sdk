@@ -270,7 +270,7 @@ initialiser
 [Cc]
 [Cc]
 [Gg][Oo]
-[Gg][Oo][Ll][Aa][Nn][Gg]
+[Gg][Oo]
 [Gg][Oo]-[Cc][Ll][Ii]
 [Gg][Oo] [Cc][Ll][Ii]
 [Gg][Oo]-[Mm][Cc][Pp]

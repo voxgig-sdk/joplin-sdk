@@ -33,22 +33,19 @@ class TagDirectTest extends TestCase
             $this->markTestSkipped($_reason ?? "skipped via sdk-test-control.json");
             return;
         }
-        if ($setup["live"]) {
-            foreach (["tag01"] as $_liveKey) {
-                if (null === ($setup["idmap"][$_liveKey] ?? null)) {
-                    Runner::live_miss(self::LIVE_STRICT, "Live test blocked: needs " . $_liveKey . " via JOPLIN_TEST_TAG_ENTID");
-                }
-            }
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
         }
         $client = $setup["client"];
 
         $params = [];
-        $params["id"] = $setup["live"] ? ($setup["idmap"]["tag01"] ?? null) : "direct01";
+        $query = [];
 
         $result = $client->direct([
-            "path" => "tags/{id}/notes",
+            "path" => "tags",
             "method" => "GET",
             "params" => $params,
+            "query" => $query,
         ]);
         if ($setup["live"]) {
             if (!self::liveOk($result)) {
@@ -76,12 +73,8 @@ class TagDirectTest extends TestCase
             $this->markTestSkipped($_reason ?? "skipped via sdk-test-control.json");
             return;
         }
-        if ($setup["live"]) {
-            foreach (["tag01"] as $_liveKey) {
-                if (null === ($setup["idmap"][$_liveKey] ?? null)) {
-                    Runner::live_miss(self::LIVE_STRICT, "Live test blocked: needs " . $_liveKey . " via JOPLIN_TEST_TAG_ENTID");
-                }
-            }
+        if (!empty($setup["live"])) {
+            Runner::live_pace();
         }
         $client = $setup["client"];
 
@@ -89,9 +82,9 @@ class TagDirectTest extends TestCase
         $query = [];
         if ($setup["live"]) {
             $list_result = $client->direct([
-                "path" => "tags/{id}/notes",
+                "path" => "tags",
                 "method" => "GET",
-                "params" => ["id" => $setup["idmap"]["tag01"] ?? null],
+                "params" => [],
             ]);
             if (!self::liveOk($list_result)) {
                 Runner::live_miss(self::LIVE_STRICT, "Live list discovery failed: " . Runner::live_describe($list_result));
@@ -104,7 +97,7 @@ class TagDirectTest extends TestCase
                 Runner::live_empty("The account has no tag record to load");
             }
             $first = is_array($records[0]) ? $records[0] : [];
-            $found = $first["id"] ?? $first["id"] ?? null;
+            $found = $first["id"] ?? null;
             if (null === $found) {
                 Runner::live_miss(self::LIVE_STRICT, "Live load blocked: discovery returned no usable identity");
             }

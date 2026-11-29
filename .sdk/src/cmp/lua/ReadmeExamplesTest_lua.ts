@@ -1,4 +1,4 @@
-import { cmp, Content, File } from '@voxgig/sdkgen'
+import { cmp, Content, File, fact } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,19 +7,28 @@ import {
 
 
 const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
-  const { ctx$: { model } } = props
+  const { target, ctx$: { model } } = props
+  // The root README where the run writes one beside this target, and the
+  // target's own documents where it writes them.
+  const link = fact(target, 'link').readme
+  const own = fact(target, 'phase').readme
+  if ('' === link && !own) {
+    return
+  }
 
   // Every active entity, keyed by its model name, is seeded with a `test01`
   // fixture whose id is `test01` — so a load({ id = "test01" }) in a doc
   // resolves offline. Bracket-string keys keep the literal valid for any
   // entity name.
   const entity = getModelPath(model, `main.${KIT}.entity`) || {}
-  const entnames = Object.values(entity)
+  const seedEntries = Object.values(entity)
     .filter((e: any) => e && e.active !== false)
-    .map((e: any) => e.name)
-
-  const seedEntries = entnames
-    .map((n: string) => `["${n}"] = { ["test01"] = { id = "test01" } }`)
+    .map((e: any) => {
+      const idField = e.id?.field
+      const extra = 'string' === typeof idField && '' !== idField && 'id' !== idField
+        ? `, [${JSON.stringify(idField)}] = "test01"` : ''
+      return `["${e.name}"] = { ["test01"] = { id = "test01"${extra} } }`
+    })
     .join(', ')
   const seedLiteral = `{ entity = { ${seedEntries} } }`
 
@@ -169,10 +178,10 @@ end
 -- All three docs are checked identically. relpath is resolved against this
 -- test file's directory (<repo>/lua/test).
 local DOCS = {
-  { label = "root README",   relpath = "../../README.md" },
-  { label = "lua/README",    relpath = "../README.md" },
+${'' === link ? '' : `  { label = "root README",   relpath = "../${link}" },
+`}${own ? `  { label = "lua/README",    relpath = "../README.md" },
   { label = "lua/REFERENCE", relpath = "../REFERENCE.md" },
-}
+` : ''}}
 
 for _, doc in ipairs(DOCS) do
   describe("lua doc examples (" .. doc.label .. ")", function()
@@ -219,6 +228,10 @@ for _, doc in ipairs(DOCS) do
           local ok, e = pcall(chunk)
           if not ok then
             local msg = tostring(e)
+            if type(e) == "table" and e.is_sdk_error then
+              msg = tostring(e.code) .. ": " .. tostring(e.msg) .. " (status " ..
+                tostring(e.status) .. ")"
+            end
             -- A nil accessor / missing method / bad index is a real doc bug:
             -- the documented call does not exist. A module that does not
             -- load is an SDK that does not load.
@@ -230,9 +243,14 @@ for _, doc in ipairs(DOCS) do
                 "error (missing method / nil call / module load): " .. msg ..
                 "\\n----\\n" .. src .. "\\n----")
             end
-            -- Other runtime errors (a seeded-fixture miss surfaces as a
-            -- tolerated not-found domain error, e.g. "request: 404") are
-            -- expected offline and tolerated.
+            -- The one error a snippet may leave uncaught: the not-found a
+            -- test-mode call gets for a record the mock does not hold.
+            local notfound = (type(e) == "table" and e.status == 404)
+              or msg:lower():find("not found", 1, true) or msg:find("%f[%d]404%f[%D]")
+            assert.is_true(notfound and true or false,
+              doc.label .. " runnable block #" .. i .. " raised an error a " ..
+              "test-mode call cannot get (only a not-found is expected): " .. msg ..
+              "\\n----\\n" .. src .. "\\n----")
           end
           ran = ran + 1
         end

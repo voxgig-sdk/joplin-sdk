@@ -34,7 +34,7 @@ func MakeConfig() map[string]any {
 					"now": "`$FUNCTION`",
 					"onEntry": "`$FUNCTION`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "none",
 			},
 			"idempotency": map[string]any{
@@ -56,7 +56,7 @@ func MakeConfig() map[string]any {
 				"optspec": map[string]any{
 					"keygen": "`$FUNCTION`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "none",
 			},
 			"metrics": map[string]any{
@@ -65,8 +65,9 @@ func MakeConfig() map[string]any {
 				},
 				"optspec": map[string]any{
 					"now": "`$FUNCTION`",
+					"sink": "`$FUNCTION`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "none",
 			},
 			"paging": map[string]any{
@@ -76,6 +77,7 @@ func MakeConfig() map[string]any {
 					"cursorParam": "cursor",
 					"firstVar": "first",
 					"limitParam": "limit",
+					"next": "auto",
 					"pageParam": "page",
 					"startPage": 1,
 				},
@@ -83,20 +85,20 @@ func MakeConfig() map[string]any {
 					"limit": "`$NUMBER`",
 					"ops": "`$LIST`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "none",
 			},
 			"ratelimit": map[string]any{
 				"options": map[string]any{
 					"active": false,
-					"burst": 5,
 					"rate": 5,
 				},
 				"optspec": map[string]any{
+					"burst": "`$NUMBER`",
 					"now": "`$FUNCTION`",
 					"sleep": "`$FUNCTION`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "wrap",
 			},
 			"retry": map[string]any{
@@ -120,7 +122,7 @@ func MakeConfig() map[string]any {
 					"jitter": "`$BOOLEAN`",
 					"sleep": "`$FUNCTION`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "wrap",
 			},
 			"station": map[string]any{
@@ -135,7 +137,7 @@ func MakeConfig() map[string]any {
 					"url": "",
 				},
 				"optspec": map[string]any{},
-				"strict": false,
+				"strict": true,
 				"transport": "wrap",
 			},
 			"test": map[string]any{
@@ -146,7 +148,7 @@ func MakeConfig() map[string]any {
 					"entity": "`$MAP`",
 					"net": "`$MAP`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "base",
 			},
 			"timeout": map[string]any{
@@ -159,7 +161,7 @@ func MakeConfig() map[string]any {
 					"now": "`$FUNCTION`",
 					"setTimer": "`$FUNCTION`",
 				},
-				"strict": false,
+				"strict": true,
 				"transport": "wrap",
 			},
 		},
@@ -291,6 +293,9 @@ func MakeConfig() map[string]any {
 								},
 								"rename": map[string]any{},
 								"transform": map[string]any{
+									"page": map[string]any{
+										"more": "`body.has_more`",
+									},
 									"req": "`reqdata`",
 									"res": "`body.items`",
 								},
@@ -338,6 +343,9 @@ func MakeConfig() map[string]any {
 								},
 								"rename": map[string]any{},
 								"transform": map[string]any{
+									"page": map[string]any{
+										"more": "`body.has_more`",
+									},
 									"req": "`reqdata`",
 									"res": "`body.items`",
 								},
@@ -699,6 +707,9 @@ func MakeConfig() map[string]any {
 								},
 								"rename": map[string]any{},
 								"transform": map[string]any{
+									"page": map[string]any{
+										"more": "`body.has_more`",
+									},
 									"req": "`reqdata`",
 									"res": "`body.items`",
 								},
@@ -746,6 +757,9 @@ func MakeConfig() map[string]any {
 								},
 								"rename": map[string]any{},
 								"transform": map[string]any{
+									"page": map[string]any{
+										"more": "`body.has_more`",
+									},
 									"req": "`reqdata`",
 									"res": "`body.items`",
 								},
@@ -1039,6 +1053,9 @@ func MakeConfig() map[string]any {
 								},
 								"rename": map[string]any{},
 								"transform": map[string]any{
+									"page": map[string]any{
+										"more": "`body.has_more`",
+									},
 									"req": "`reqdata`",
 									"res": "`body.items`",
 								},
@@ -1086,6 +1103,9 @@ func MakeConfig() map[string]any {
 								},
 								"rename": map[string]any{},
 								"transform": map[string]any{
+									"page": map[string]any{
+										"more": "`body.has_more`",
+									},
 									"req": "`reqdata`",
 									"res": "`body.items`",
 								},

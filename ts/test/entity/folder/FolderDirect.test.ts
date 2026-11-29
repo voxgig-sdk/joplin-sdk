@@ -20,7 +20,7 @@ import {
 } from '../../utility'
 
 
-loadEnvLocal(__dirname + '/../../../.env.local')
+loadEnvLocal(__dirname + '/../../../../.env.local')
 
 
 describe('FolderDirect', async () => {
@@ -43,17 +43,16 @@ describe('FolderDirect', async () => {
     if (liveScenariosActive()) { t.skip('Covered by live operation scenarios'); return }
     const setup = directSetup({ id: 'direct01' })
     if (maybeSkipControl(t, 'direct', 'direct-load-folder', setup.live)) return
-    if (skipIfMissingIds(t, setup, ["folder01"], LIVE_STRICT)) return
     const { client, calls } = setup
 
     const params: any = {}
     const query: any = {}
     if (setup.live) {
       const listResult: any = await client.direct({
-        path: 'folders/{id}/notes',
+        path: 'folders',
         method: 'GET',
         params: {
-        id: setup.idmap['folder01'],
+
         },
       })
       if (!listResult.ok || listResult.status < 200 || listResult.status >= 300) {
@@ -66,7 +65,7 @@ describe('FolderDirect', async () => {
       if (0 === listArr.length) {
         return void liveEmpty(t, 'The account has no folder record to load')
       }
-      const candidateId = listArr[0]?.id ?? listArr[0]?.id
+      const candidateId = listArr[0]?.id
       if (null == candidateId) {
         return void liveMiss(t, LIVE_STRICT, 'Live load blocked: discovery returned no usable identity')
       }
@@ -105,19 +104,13 @@ describe('FolderDirect', async () => {
     if (liveScenariosActive()) { t.skip('Covered by live operation scenarios'); return }
     const setup = directSetup([{ id: 'direct01' }, { id: 'direct02' }])
     if (maybeSkipControl(t, 'direct', 'direct-list-folder', setup.live)) return
-    if (skipIfMissingIds(t, setup, ["folder01"], LIVE_STRICT)) return
     const { client, calls } = setup
 
     const params: any = {}
     const query: any = {}
-    if (setup.live) {
-      params.id = setup.idmap['folder01']
-    } else {
-      params.id = 'direct01'
-    }
 
     const result: any = await client.direct({
-      path: 'folders/{id}/notes',
+      path: 'folders',
       method: 'GET',
       params,
       query,
@@ -139,7 +132,6 @@ describe('FolderDirect', async () => {
       assert(listArr!.length === 2)
       assert(calls.length === 1)
       assert(calls[0].init.method === 'GET')
-      assert(calls[0].url.includes('direct01'))
     }
   })
 

@@ -11,6 +11,8 @@ class Context {
     out = {};
     // Store for the current operation.
     current = new WeakMap();
+    // Set by makeError as it fires PreUnexpected, which fires once per operation.
+    unexpectedFired = false;
     ctrl = {};
     meta = {};
     client;
@@ -20,6 +22,8 @@ class Context {
     config;
     entopts;
     options;
+    // The clean registry, which holds every registered credential in plain form.
+    cleancfg;
     opmap;
     response;
     result;
@@ -45,6 +49,7 @@ class Context {
         this.config = (0, StructUtility_1.getprop)(ctxmap, 'config', (0, StructUtility_1.getprop)(basectx, 'config'));
         this.entopts = (0, StructUtility_1.getprop)(ctxmap, 'entopts', (0, StructUtility_1.getprop)(basectx, 'entopts'));
         this.options = (0, StructUtility_1.getprop)(ctxmap, 'options', (0, StructUtility_1.getprop)(basectx, 'options'));
+        this.cleancfg = (0, StructUtility_1.getprop)(ctxmap, 'cleancfg', (0, StructUtility_1.getprop)(basectx, 'cleancfg'));
         this.entity = (0, StructUtility_1.getprop)(ctxmap, 'entity', (0, StructUtility_1.getprop)(basectx, 'entity'));
         this.shared = (0, StructUtility_1.getprop)(ctxmap, 'shared', (0, StructUtility_1.getprop)(basectx, 'shared'));
         this.opmap = (0, StructUtility_1.getprop)(ctxmap, 'opmap', (0, StructUtility_1.getprop)(basectx, 'opmap'));

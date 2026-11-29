@@ -14,7 +14,7 @@ typedef struct entyvar_entity {
   voxgig_value* data;     // Map
   voxgig_value* mtch;     // Map
   Context* entctx;
-  // Set once a successful `remove` resolves on this instance.
+  // Set when a remove marks this instance deleted.
   bool deleted;
 } entyvar_entity;
 
@@ -72,6 +72,13 @@ Entity* entyvar_entity_new(ProjectNameSDK* client, voxgig_value* entopts) {
   return (Entity*)self;
 }
 
+// A failed step leaves through make_error, then PreDone, which it skipped.
+static voxgig_value* entyvar_failed(Context* ctx, PNError* e, PNError** err) {
+  voxgig_value* out = make_error_util(ctx, e, err);
+  feature_hook_util(ctx, "PreDone");
+  return out;
+}
+
 // Pipeline: make_point -> make_spec -> make_request -> make_response ->
 // make_result -> post_done -> done. Feature hooks fire between stages.
 static voxgig_value* entyvar_run_op(entyvar_entity* self, Context* ctx,
@@ -83,31 +90,31 @@ static voxgig_value* entyvar_run_op(entyvar_entity* self, Context* ctx,
   // #PrePoint-Hook
 
   voxgig_value* point = make_point_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx_out_set_point_val(ctx, point);
 
   // #PreSpec-Hook
 
   Spec* spec = make_spec_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_spec = spec;
 
   // #PreRequest-Hook
 
   Response* resp = make_request_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_request = resp;
 
   // #PreResponse-Hook
 
   Response* resp2 = make_response_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_response = resp2;
 
   // #PreResult-Hook
 
   SdkResult* result = make_result_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_result = result;
 
   // #PreDone-Hook
@@ -134,15 +141,13 @@ static voxgig_value* entyvar_stream_items(voxgig_value* data, PNError** err) {
 }
 
 // Streaming operation. Runs `action` through the full pipeline and returns a
-// List of the result items, so the `streaming` feature's incremental output
-// is reachable from a generated entity (a normal op call materialises the
-// whole result). This runtime is synchronous and C has no lazy iterators, so
-// the returned value is a List cursor the caller walks (voxgig_as_list).
-// `callopts` parameterises the call:
+// List of the result items, so the `streaming` feature's incremental output,
+// when that feature is active, is reachable from a generated entity (a
+// normal op call materialises the whole result). This runtime is synchronous
+// and C has no lazy iterators, so the returned value is a List cursor the
+// caller walks (voxgig_as_list). `callopts` parameterises the call:
 //   - inbound (download): the items/chunks the streaming feature produces when
 //     active, else the materialised items;
-//   - outbound (upload): a `body` in `callopts` is attached to the request
-//     (reqdata `body$`) so the transport can stream a payload;
 //   - `ctrl` (pipeline control) threads pipeline options.
 voxgig_value* entyvar_stream(Entity* e, const char* action, voxgig_value* args,
                              voxgig_value* callopts, PNError** err) {
@@ -174,39 +179,31 @@ voxgig_value* entyvar_stream(Entity* e, const char* action, voxgig_value* args,
   cs.reqmatch = reqmatch;
   Context* ctx = make_context_util(cs, entyvar_ent_ctx(self));
 
-  // Outbound: attach a caller `body` so the transport can stream a payload.
-  voxgig_value* body = getp(stream_opts, "body");
-  if (!v_is_noval(body) && !v_is_null(body)) {
-    voxgig_value* reqdata = voxgig_is_map(ctx->reqdata) ? ctx->reqdata : voxgig_new_map();
-    setp(reqdata, "body$", v_share(body));
-    ctx->reqdata = reqdata;
-  }
-
   PNError* pe = NULL;
 
   feature_hook_util(ctx, "PrePoint");
   voxgig_value* point = make_point_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx_out_set_point_val(ctx, point);
 
   feature_hook_util(ctx, "PreSpec");
   Spec* spec = make_spec_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_spec = spec;
 
   feature_hook_util(ctx, "PreRequest");
   Response* resp = make_request_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_request = resp;
 
   feature_hook_util(ctx, "PreResponse");
   Response* resp2 = make_response_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_response = resp2;
 
   feature_hook_util(ctx, "PreResult");
   SdkResult* result = make_result_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_result = result;
 
   feature_hook_util(ctx, "PreDone");
@@ -242,8 +239,7 @@ static Entity* entyvar_make(Entity* e) {
 static voxgig_value* entyvar_data(Entity* e, voxgig_value* args) {
   entyvar_entity* self = (entyvar_entity*)e;
   if (args && !v_is_noval(args) && !v_is_null(args)) {
-    voxgig_value* cloned = to_map(voxgig_clone(args));
-    self->data = voxgig_is_map(cloned) ? cloned : voxgig_new_map();
+    self->data = voxgig_clone(args);
     feature_hook_util(entyvar_ent_ctx(self), "SetData");
   }
   feature_hook_util(entyvar_ent_ctx(self), "GetData");
@@ -273,9 +269,9 @@ static voxgig_value* entyvar_matchv(Entity* e, voxgig_value* args) {
 
 // #RemoveOp
 
-// `remove` resolves to the entity, marked. The instance KEEPS the data it
-// held - a caller can still read what was deleted - but it is no longer a
-// live record.
+// A remove resolves to the entity, marked deleted. The instance KEEPS the
+// data it held - a caller can still read what was deleted - but it is no
+// longer a live record.
 static void entyvar_mark_deleted(Entity* e) {
   ((entyvar_entity*)e)->deleted = true;
 }

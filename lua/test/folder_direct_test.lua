@@ -32,25 +32,18 @@ describe("FolderDirect", function()
       return
     end
     if setup.live then
-      for _, _live_key in ipairs({"folder01"}) do
-        if setup.idmap[_live_key] == nil then
-          runner.live_miss(pending, LIVE_STRICT, "Live test blocked: needs " .. _live_key .. " via JOPLIN_TEST_FOLDER_ENTID")
-        end
-      end
+      runner.live_pace()
     end
     local client = setup.client
 
     local params = {}
-    if setup.live then
-      params["id"] = setup.idmap["folder01"]
-    else
-      params["id"] = "direct01"
-    end
+    local query = {}
 
     local result, err = client:direct({
-      path = "folders/{id}/notes",
+      path = "folders",
       method = "GET",
       params = params,
+      query = query,
     })
     if setup.live then
       if not live_ok(result, err) then
@@ -78,11 +71,7 @@ describe("FolderDirect", function()
       return
     end
     if setup.live then
-      for _, _live_key in ipairs({"folder01"}) do
-        if setup.idmap[_live_key] == nil then
-          runner.live_miss(pending, LIVE_STRICT, "Live test blocked: needs " .. _live_key .. " via JOPLIN_TEST_FOLDER_ENTID")
-        end
-      end
+      runner.live_pace()
     end
     local client = setup.client
 
@@ -90,9 +79,9 @@ describe("FolderDirect", function()
     local query = {}
     if setup.live then
       local list_result, list_err = client:direct({
-        path = "folders/{id}/notes",
+        path = "folders",
         method = "GET",
-        params = {["id"] = setup.idmap["folder01"]},
+        params = {},
       })
       if not live_ok(list_result, list_err) then
         runner.live_miss(pending, LIVE_STRICT, "Live list discovery failed: " .. runner.live_describe(list_result, list_err))
@@ -105,7 +94,7 @@ describe("FolderDirect", function()
         runner.live_empty(pending, "The account has no folder record to load")
       end
       local first = type(records[1]) == "table" and records[1] or {}
-      local found = first["id"] or first["id"]
+      local found = first["id"]
       if found == nil then
         runner.live_miss(pending, LIVE_STRICT, "Live load blocked: discovery returned no usable identity")
       end

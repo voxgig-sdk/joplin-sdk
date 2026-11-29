@@ -6,9 +6,9 @@ module JoplinUtilities
     point = ctx.point
     params = []
     if point
-      args = VoxgigStruct.getprop(point, "args")
+      args = JoplinStruct.getprop(point, "args")
       if args.is_a?(Hash)
-        p = VoxgigStruct.getprop(args, "params")
+        p = JoplinStruct.getprop(args, "params")
         params = p if p.is_a?(Array)
       end
     end
@@ -16,7 +16,7 @@ module JoplinUtilities
     params.each do |pd|
       val = utility.param.call(ctx, pd)
       if val && pd.is_a?(Hash)
-        name = VoxgigStruct.getprop(pd, "name")
+        name = JoplinStruct.getprop(pd, "name")
         out[name] = val if name.is_a?(String) && !name.empty?
       end
     end

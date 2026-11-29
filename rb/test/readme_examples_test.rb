@@ -48,6 +48,11 @@ class ReadmeExamplesTest < Minitest::Test
     "Tag" => "tag",
   }
 
+  # Fixture key => the entity's declared identity field, where it is not "id".
+  ID_FIELDS = {
+
+  }
+
   # Documented SDK method names — used only to recognise the NARROW
   # signature/method-table "illustration" class.
   METHODS = %w[options_map get_utility prepare direct data_get data_set match_get match_set make get_name]
@@ -60,6 +65,10 @@ class ReadmeExamplesTest < Minitest::Test
   # opposed to an expected not-found / domain error, which is tolerated), and
   # the ScriptError classes an SDK that does not load raises.
   FATAL = /NoMethodError|NameError|ArgumentError|SyntaxError|LoadError|NotImplementedError|undefined method|undefined local variable|uninitialized constant|wrong number of arguments/
+
+  # The one error a snippet may leave uncaught: the not-found a test-mode call
+  # gets for a record the mock does not hold.
+  NOT_FOUND = /\b404\b|not found/i
 
   # Extract every fenced ruby block from all three docs, each tagged with its
   # source doc label and its index within that doc.
@@ -147,22 +156,24 @@ class ReadmeExamplesTest < Minitest::Test
     refs = ENTITIES.select { |name, _| block =~ /#{CLIENT}\.#{Regexp.escape(name)}\b/ }
     refs = ENTITIES if refs.empty?
     entity = {}
-    refs.each_value { |storage| entity[storage] = { "test01" => { "id" => "test01" } } }
+    refs.each_value do |storage|
+      record = { "id" => "test01" }
+      record[ID_FIELDS[storage]] = "test01" if ID_FIELDS.key?(storage)
+      entity[storage] = { "test01" => record }
+    end
     { "entity" => entity }.inspect
   end
 
   # Rewrite a runnable block into an executable offline test-mode program: the
   # doc's own require of the SDK file is stripped (we require it by absolute
-  # path); any real client constructor (.new/.test) becomes <Sdk>SDK.test(<fixtures>);
-  # a block that only uses a client variable gets such a constructor prepended. (The
-  # constructor arg-list match is deliberately shallow — it does not span nested
-  # parens — because runnable op blocks never build a client inline with a
-  # lambda/closure argument.)
+  # path); any real client constructor (.new/.test), its argument list matched
+  # to the parenthesis that balances it, becomes <Sdk>SDK.test(<fixtures>); a
+  # block that only uses a client variable gets such a constructor prepended.
   def to_runner(block)
     fixtures = fixtures_literal(block)
     # Drop the doc's own require of the SDK file; we require it by absolute path.
     block = block.gsub(/^[ \t]*require(?:_relative|_once)?[^\n]*#{Regexp.escape(SDK_BASE)}[^\n]*\r?\n?/i, "")
-    ctor_re = /#{Regexp.escape(SDK_CLASS)}\.(?:new|test)(?:\([^()]*\))?/
+    ctor_re = /#{Regexp.escape(SDK_CLASS)}\.(?:new|test)(?<args>\((?:[^()]|\g<args>)*\))?/
     body =
       if block =~ /#{Regexp.escape(SDK_CLASS)}\.(?:new|test)\b/
         block.gsub(ctor_re) { "#{SDK_CLASS}.test(#{fixtures})" }
@@ -175,9 +186,8 @@ class ReadmeExamplesTest < Minitest::Test
   # Every RUNNABLE block is executed offline in test mode and must not raise a
   # real Ruby-level error — even one an error-handling example swallows in a
   # rescue and prints: the captured output is scanned for FATAL either way, so a
-  # programming error in a documented begin/rescue cannot slip through. Expected
-  # domain errors (e.g. "404: Not found") never match FATAL, so caught not-found
-  # cases stay tolerated.
+  # programming error in a documented begin/rescue cannot slip through. An SDK
+  # error the snippet leaves uncaught fails it too, unless it is a not-found.
   def test_ruby_examples_run_offline
     failures = []
     runnable = ruby_blocks.select { |blk| runnable?(blk[:code]) }
@@ -213,13 +223,16 @@ class ReadmeExamplesTest < Minitest::Test
         runnable.each_with_index do |blk, i|
           seg = batch_segment(out, i)
           code = status.exitstatus
-          if seg.nil?
-            solo, sstatus = Open3.capture2e("ruby", paths[i])
-            solo.force_encoding(Encoding::UTF_8)
-            seg = solo
+          solo = seg.nil?
+          if solo
+            alone, sstatus = Open3.capture2e("ruby", paths[i])
+            alone.force_encoding(Encoding::UTF_8)
+            seg = alone
             code = sstatus.exitstatus
           end
-          if seg =~ FATAL
+          raised = seg[/^FATAL: (.*)$/, 1]
+          raised = seg if raised.nil? && code != 0 && solo
+          if seg =~ FATAL || (!raised.nil? && raised !~ NOT_FOUND)
             failures << "#{blk[:doc]} ##{blk[:n]} (exit #{code}):\n#{seg}\n#{blk[:code]}"
           end
         end

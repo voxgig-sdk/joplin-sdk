@@ -48,13 +48,17 @@ end
 -- also holds the client and the utility.
 function FolderEntity:to_record()
   local rec = self._utility.clean(self._entctx, vs.clone(self._data or {}))
-  rec["voxgig$entity"] = self._name
+  if type(rec) == "table" then
+    rec["voxgig$entity"] = self._name
+  end
   return rec
 end
 
 FolderEntity.__tostring = function(self)
   local rec = self:to_record()
-  rec["voxgig$entity"] = nil
+  if type(rec) == "table" then
+    rec["voxgig$entity"] = nil
+  end
   return self._name .. " " .. json.encode(rec)
 end
 
@@ -72,9 +76,9 @@ function FolderEntity:make()
 end
 
 
--- Every operation resolves to the entity; `remove` additionally marks
--- it. The instance KEEPS the data it held — a caller can still read what
--- was deleted — but it is no longer a live record. See AGENTS.md.
+-- Every operation resolves to the entity; a remove additionally marks it
+-- deleted. The instance KEEPS the data it held — a caller can still read
+-- what was deleted — but it is no longer a live record.
 function FolderEntity:mark_deleted()
   self._deleted = true
 end
@@ -87,7 +91,7 @@ end
 
 function FolderEntity:data_set(args)
   if args ~= nil then
-    self._data = helpers.to_map(vs.clone(args)) or {}
+    self._data = vs.clone(args)
     self._utility.feature_hook(self._entctx, "SetData")
   end
 end
@@ -113,15 +117,13 @@ function FolderEntity:match_get()
 end
 
 
--- Feature #4: run `action` through the full pipeline and return a stateful
--- iterator over result items, so the `streaming` feature's incremental output
--- is reachable from a generated entity (a normal op call materialises the
--- whole result). Use it as `for item in ent:stream("list") do ... end`.
--- `callopts` parameterises the call:
+-- Run `action` through the full pipeline and return a stateful
+-- iterator over result items, so the `streaming` feature's incremental
+-- output, when that feature is active, is reachable from a generated entity
+-- (a normal op call materialises the whole result). Use it as `for item in
+-- ent:stream("list") do ... end`. `callopts` parameterises the call:
 --   - inbound (download): iterate items/chunks (from the streaming feature
 --     when active, else the materialised items);
---   - outbound (upload): an iterable `body` in callopts is attached to the
---     request so the transport can stream the payload;
 --   - `ctrl` (pipeline control) and `signal` (cancellation) honoured.
 function FolderEntity:stream(action, args, callopts)
   local utility = self._utility
@@ -150,15 +152,6 @@ function FolderEntity:stream(action, args, callopts)
 
   local ctx = utility.make_context(ctxmap, self._entctx)
 
-  -- Outbound: expose the caller's iterable payload so the request builder /
-  -- transport can stream it as the request body.
-  local body = callopts["body"]
-  if body ~= nil then
-    ctx.reqdata = ctx.reqdata or {}
-    ctx.reqdata["body$"] = body
-    ctx.meta["stream_out"] = body
-  end
-
   local function aborted()
     if signal == nil then
       return false
@@ -172,8 +165,14 @@ function FolderEntity:stream(action, args, callopts)
     return false
   end
 
+  local predone = false
+
   local co = coroutine.create(function()
     local failed = self:_stream_steps(ctx)
+    if failed == nil then
+      predone = true
+      utility.feature_hook(ctx, "PreDone")
+    end
     local result = ctx.result
 
     -- Inbound: prefer the streaming feature's incremental iterator; else fall
@@ -230,6 +229,10 @@ function FolderEntity:stream(action, args, callopts)
     if ok then
       if coroutine.status(co) == "dead" then
         utility.clean_explain(ctx)
+        if not predone then
+          predone = true
+          item = self:_late_done(ctx) or item
+        end
         if item ~= nil then
           error(item, 0)
         end
@@ -238,11 +241,18 @@ function FolderEntity:stream(action, args, callopts)
     end
 
     -- What a hook raises here must not escape the cleaning below.
-    local hookok, hookerr = pcall(utility.feature_hook, ctx, "PreUnexpected")
+    local hookok, hookerr = true, nil
+    if not ctx.unexpected_fired then
+      hookok, hookerr = pcall(utility.feature_hook, ctx, "PreUnexpected")
+    end
     if not hookok then
       item = hookerr
     end
     local err = self:_unexpected(ctx, item)
+    if not predone then
+      predone = true
+      err = self:_late_done(ctx) or err
+    end
     if err ~= nil then
       error(err, 0)
     end
@@ -251,7 +261,7 @@ function FolderEntity:stream(action, args, callopts)
 end
 
 
--- The steps an operation runs, with their hooks; the first that fails hands
+-- The steps before PreDone, with their hooks; the first that fails hands
 -- back its error.
 function FolderEntity:_stream_steps(ctx)
   local utility = self._utility
@@ -295,7 +305,6 @@ function FolderEntity:_stream_steps(ctx)
     return err
   end
 
-  utility.feature_hook(ctx, "PreDone")
   return nil
 end
 
@@ -446,19 +455,45 @@ end
 -- leaves cleaned, and so does the explain record it interrupted.
 function FolderEntity:_run_op(ctx, post_done)
   local utility = self._utility
-  local ok, out, err = pcall(self._run_steps, self, ctx, post_done)
+  local state = { predone = false }
+  local ok, out, err = pcall(self._run_steps, self, ctx, post_done, state)
   if ok then
+    -- A refusal or a failed step left before PreDone.
+    if not state.predone then
+      local lerr = self:_late_done(ctx)
+      if lerr ~= nil then
+        return nil, lerr
+      end
+    end
     return out, err
   end
 
   -- What a hook raises here must not escape the cleaning below.
   local hookok, hookerr = pcall(function()
-    utility.feature_hook(ctx, "PreUnexpected")
+    -- Once per operation: make_error fires it for its own error.
+    if not ctx.unexpected_fired then
+      utility.feature_hook(ctx, "PreUnexpected")
+    end
   end)
   if not hookok then
     out = hookerr
   end
-  return nil, self:_unexpected(ctx, out)
+  local uerr = self:_unexpected(ctx, out)
+  if not state.predone then
+    uerr = self:_late_done(ctx) or uerr
+  end
+  return nil, uerr
+end
+
+
+-- PreDone on an exit that left before it. What the hook raises is the
+-- error, cleaned, in place of the one already on its way out.
+function FolderEntity:_late_done(ctx)
+  local ok, hookerr = pcall(self._utility.feature_hook, ctx, "PreDone")
+  if ok then
+    return nil
+  end
+  return self:_unexpected(ctx, hookerr)
 end
 
 
@@ -483,7 +518,7 @@ function FolderEntity:_unexpected(ctx, raised)
 end
 
 
-function FolderEntity:_run_steps(ctx, post_done)
+function FolderEntity:_run_steps(ctx, post_done, state)
   local utility = self._utility
 
   utility.feature_hook(ctx, "PrePoint")
@@ -530,6 +565,7 @@ function FolderEntity:_run_steps(ctx, post_done)
     return utility.make_error(ctx, err)
   end
 
+  state.predone = true
   utility.feature_hook(ctx, "PreDone")
 
   post_done()
@@ -544,9 +580,9 @@ function FolderEntity:_run_steps(ctx, post_done)
   -- instance, and the caller reaches the record through data(). Two
   -- structural exceptions: `list` resolves to the ARRAY of entity
   -- instances make_result built, and a failed op with throwing disabled
-  -- hands back the error payload unchanged. `remove` additionally marks
+  -- hands back the error payload unchanged. A remove additionally marks
   -- the entity deleted; it KEEPS its data, so a caller can still read
-  -- what was removed. See AGENTS.md "Entity operations return ENTITIES".
+  -- what was removed.
   local opname = ctx.op ~= nil and ctx.op.name or nil
 
   if ctx.result ~= nil and ctx.result.ok and opname ~= "list" then

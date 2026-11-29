@@ -45,7 +45,7 @@ func TestTagEntity(t *testing.T) {
 		}
 	})
 
-	// Feature #4: the entity Stream(action, ...) method runs the op pipeline and
+	// The entity Stream(action, ...) method runs the op pipeline and
 	// returns a channel over result items. With the streaming feature active it
 	// yields the feature's incremental output; otherwise it falls back to the
 	// materialised list so Stream always yields.
@@ -200,9 +200,79 @@ func TestTagEntity(t *testing.T) {
 				return
 			}
 		}
+		if setup.live && os.Getenv("VOXGIG_GETONLY_GUARD") == "TRUE" {
+			t.Log("LIVE STEP {\"id\":\"tag.create.0\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs POST /tags\"}")
+			t.Log("LIVE STEP {\"id\":\"tag.update.2\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs PUT /tags/{id}\"}")
+			t.Log("LIVE STEP {\"id\":\"tag.remove.4\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs DELETE /tags/{id}\"}")
+			t.Log("LIVE STEP {\"id\":\"tag.list.5\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: checks a removal this run does not make\"}")
+		client := setup.client
+		_ = client
+		if setup.live {
+			var _liveId any
+			if !setup.syntheticOnly {
+				_liveId = setup.idmap["tag01"]
+			}
+			livePace()
+			liveExisting(t, tagEntityLiveStrict, setup.data, "tag", "id", _liveId,
+				func() (any, error) {
+					return client.Tag(nil).List(map[string]any{}, nil)
+				})
+		}
+
+		// Bootstrap entity data from existing test data (no create step in flow).
+		tagRef01DataRaw := vs.Items(core.ToMapAny(vs.GetPath(setup.data, "existing.tag")))
+		var tagRef01Data map[string]any
+		if len(tagRef01DataRaw) > 0 {
+			tagRef01Data = core.ToMapAny(tagRef01DataRaw[0][1])
+		}
+		// Discard guards against Go's unused-var check when the flow's steps
+		// happen not to consume the bootstrap data (e.g. list-only flows).
+		_ = tagRef01Data
+
+		if setup.live {
+			livePace()
+		}
+		// LIST
+		tagRef01Ent := client.Tag(nil)
+		tagRef01Match := map[string]any{}
+
+		tagRef01ListResult, err := tagRef01Ent.List(tagRef01Match, nil)
+		if err != nil {
+			t.Fatalf("list failed: %v", err)
+		}
+		_, tagRef01ListOk := tagRef01ListResult.([]any)
+		if !tagRef01ListOk {
+			t.Fatalf("expected list result to be an array, got %T", tagRef01ListResult)
+		}
+
+		if setup.live {
+			livePace()
+		}
+		// LOAD
+		tagRef01MatchDt0 := map[string]any{
+			"id": tagRef01Data["id"],
+		}
+		tagRef01DataDt0Loaded, err := tagRef01Ent.Load(tagRef01MatchDt0, nil)
+		if err != nil {
+			t.Fatalf("load failed: %v", err)
+		}
+		tagRef01DataDt0LoadResult := core.ToMapAny(entityData(tagRef01DataDt0Loaded))
+		if tagRef01DataDt0LoadResult == nil {
+			t.Fatal("expected load result to be a map")
+		}
+		if !liveSameId(tagRef01DataDt0LoadResult["id"], tagRef01Data["id"]) {
+			t.Fatal("expected load result id to match")
+		}
+
+		return
+		}
+
 		client := setup.client
 		_ = client
 
+		if setup.live {
+			livePace()
+		}
 		// CREATE
 		tagRef01Ent := client.Tag(nil)
 		tagRef01Data := core.ToMapAny(vs.GetProp(
@@ -220,6 +290,9 @@ func TestTagEntity(t *testing.T) {
 			t.Fatal("expected created entity to have an id")
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// LIST
 		tagRef01Match := map[string]any{}
 
@@ -237,6 +310,9 @@ func TestTagEntity(t *testing.T) {
 			t.Fatal("expected to find created entity in list")
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// UPDATE
 		tagRef01DataUp0Up := map[string]any{
 			"id": tagRef01Data["id"],
@@ -254,13 +330,16 @@ func TestTagEntity(t *testing.T) {
 		if tagRef01ResdataUp0 == nil {
 			t.Fatal("expected update result to be a map")
 		}
-		if tagRef01ResdataUp0["id"] != tagRef01DataUp0Up["id"] {
+		if !liveSameId(tagRef01ResdataUp0["id"], tagRef01DataUp0Up["id"]) {
 			t.Fatal("expected update result id to match")
 		}
 		if tagRef01ResdataUp0[tagRef01MarkdefUp0Name] != tagRef01MarkdefUp0Value {
 			t.Fatalf("expected %s to be updated, got %v", tagRef01MarkdefUp0Name, tagRef01ResdataUp0[tagRef01MarkdefUp0Name])
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// LOAD
 		tagRef01MatchDt0 := map[string]any{
 			"id": tagRef01Data["id"],
@@ -273,10 +352,13 @@ func TestTagEntity(t *testing.T) {
 		if tagRef01DataDt0LoadResult == nil {
 			t.Fatal("expected load result to be a map")
 		}
-		if tagRef01DataDt0LoadResult["id"] != tagRef01Data["id"] {
+		if !liveSameId(tagRef01DataDt0LoadResult["id"], tagRef01Data["id"]) {
 			t.Fatal("expected load result id to match")
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// REMOVE
 		tagRef01MatchRm0 := map[string]any{
 			"id": tagRef01Data["id"],
@@ -286,6 +368,9 @@ func TestTagEntity(t *testing.T) {
 			t.Fatalf("remove failed: %v", err)
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// LIST
 		tagRef01MatchRt0 := map[string]any{}
 
@@ -376,7 +461,7 @@ func tagBasicSetup(extra map[string]any) *entityTestSetup {
 			},
 			extraOpts,
 		})
-		client = sdk.NewJoplinSDK(core.ToMapAny(mergedOpts))
+		client = newClient(core.ToMapAny(mergedOpts))
 	}
 
 	live := env["JOPLIN_TEST_LIVE"] == "TRUE"

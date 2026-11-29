@@ -20,13 +20,13 @@ type ListArgs struct {
 // LoadArgs is what an agent sends to joplin_load.
 type LoadArgs struct {
 	Entity string         `json:"entity" jsonschema:"one of: folder | note | tag"`
-	Query  map[string]any `json:"query" jsonschema:"match map naming the record, such as {\"id\":1}"`
+	Query  map[string]any `json:"query" jsonschema:"match map naming the record, such as {\"id\":\"example_id\"}"`
 }
 
 func registerTools(server *mcp.Server, client *sdk.JoplinSDK) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "joplin_list",
-		Description: "List records from Joplin. Args: entity, query (optional filter map; omit it for the first page). Returns the first page of records as JSON.",
+		Description: "List records from Joplin. Args: entity, query (optional filter map; omit it for the first page). Returns the first page of records under `items` as JSON.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		InputSchema: entitySchema[ListArgs]("folder", "note", "tag"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ListArgs) (*mcp.CallToolResult, any, error) {
@@ -34,7 +34,7 @@ func registerTools(server *mcp.Server, client *sdk.JoplinSDK) {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "joplin_load",
-		Description: "Load one record from Joplin. Args: entity, query (match map naming the record, such as {\"id\":1}). Returns the record as JSON.",
+		Description: "Load one record from Joplin. Args: entity, query (match map naming the record, such as {\"id\":\"example_id\"}). Returns the record as JSON.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		InputSchema: entitySchema[LoadArgs]("folder", "note", "tag"),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args LoadArgs) (*mcp.CallToolResult, any, error) {
@@ -88,6 +88,15 @@ func runOp(_ context.Context, client *sdk.JoplinSDK, op string, entity string, i
 	// plain map[string]any (or []any of maps for list) suitable for
 	// JSON marshalling.
 	data := extractData(result)
+	// MCP requires structuredContent to be an object, so a list is wrapped.
+	switch items := data.(type) {
+	case []any:
+		data = map[string]any{"items": items}
+	case nil:
+		if "list" == op {
+			data = map[string]any{"items": []any{}}
+		}
+	}
 	body, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return toolError(fmt.Sprintf("marshal: %v", err))
@@ -101,7 +110,7 @@ func runOp(_ context.Context, client *sdk.JoplinSDK, op string, entity string, i
 
 // entityFor dispatches on the lowercase entity name. The generator
 // emits one `case "<name>":` per entity defined in the SDK model.
-func entityFor(client *sdk.JoplinSDK, name string) (sdk.JoplinEntity, error) {
+func entityFor(client *sdk.JoplinSDK, name string) (sdk.JoplinEntityBase, error) {
 	switch strings.ToLower(name) {
 	case "folder":
 		return client.Folder(nil), nil

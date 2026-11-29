@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.makeSpec = makeSpec;
 const types_1 = require("../types");
+const MediaUtility_1 = require("./MediaUtility");
 const PrepareMethodUtility_1 = require("./PrepareMethodUtility");
 function makeSpec(ctx) {
     // A PreSpec hook's rejection, which the pipeline raises; ctx.spec stays a spec.
@@ -36,6 +37,20 @@ function makeSpec(ctx) {
     ctx.spec.params = prepareParams(ctx);
     ctx.spec.query = prepareQuery(ctx);
     ctx.spec.headers = prepareHeaders(ctx);
+    // A call's accept names one declared response type, and wins over the client's.
+    if (null != ctx.ctrl.accept) {
+        const accept = (0, MediaUtility_1.chosenMedia)(point, ctx.ctrl.accept);
+        if (null == accept) {
+            return ctx.error('spec_accept_undeclared', 'Accept "' + ctx.ctrl.accept +
+                '" is not a response type operation "' + ctx.op.name + '" declares (declared: ' +
+                ((0, MediaUtility_1.declaredMedia)(point).join(', ') || 'none') + ').');
+        }
+        for (const key of Object.keys(ctx.spec.headers)) {
+            if ('accept' === key.toLowerCase())
+                delete ctx.spec.headers[key];
+        }
+        ctx.spec.headers.accept = accept;
+    }
     if ('graphql' === point.kind) {
         ctx.spec.body = utility.graphqlBody(ctx);
         ctx.spec.path = '';

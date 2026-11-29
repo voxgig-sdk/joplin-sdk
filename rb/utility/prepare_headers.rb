@@ -6,11 +6,11 @@ module JoplinUtilities
   # The form style of a cookie parameter: a list repeats the name, a map sends
   # its own keys, and every value is percent-encoded.
   def self.cookie_pair(wire, val)
-    esc = ->(v) { VoxgigStruct.escurl(VoxgigStruct.stringify(v)) }
-    pairs = if VoxgigStruct.islist(val)
+    esc = ->(v) { JoplinStruct.escurl(JoplinStruct.stringify(v)) }
+    pairs = if JoplinStruct.islist(val)
       val.map { |item| "#{wire}=#{esc.call(item)}" }
-    elsif VoxgigStruct.ismap(val)
-      VoxgigStruct.keysof(val).map { |key| "#{VoxgigStruct.escurl(key)}=#{esc.call(val[key])}" }
+    elsif JoplinStruct.ismap(val)
+      JoplinStruct.keysof(val).map { |key| "#{JoplinStruct.escurl(key)}=#{esc.call(val[key])}" }
     else
       ["#{wire}=#{esc.call(val)}"]
     end
@@ -18,8 +18,8 @@ module JoplinUtilities
   end
   PrepareHeaders = ->(ctx) {
     options = ctx.client.options_map
-    headers = VoxgigStruct.getprop(options, "headers")
-    out = headers ? VoxgigStruct.clone(headers) : {}
+    headers = JoplinStruct.getprop(options, "headers")
+    out = headers ? JoplinStruct.clone(headers) : {}
     out = {} unless out.is_a?(Hash)
     out = JoplinUtilities.media_headers(ctx.point, out)
     # A header argument replaces a default of the same name, whatever its case.
@@ -27,7 +27,7 @@ module JoplinUtilities
       next if val.nil?
       wire = orig.downcase
       out.delete_if { |k, _| k.is_a?(String) && k.downcase == wire }
-      out[wire] = VoxgigStruct.stringify(val)
+      out[wire] = JoplinStruct.stringify(val)
     end
     # A cookie argument travels in the cookie header, form serialized and
     # percent-encoded, replacing a cookie of the same name among those the
@@ -35,7 +35,7 @@ module JoplinUtilities
     sent = JoplinUtilities.call_args(ctx, "cookie").reject { |_name, _orig, val| val.nil? }
     unless sent.empty?
       names = sent.flat_map do |_name, orig, val|
-        VoxgigStruct.ismap(val) ? VoxgigStruct.keysof(val).map { |k| VoxgigStruct.escurl(k) } : [orig]
+        JoplinStruct.ismap(val) ? JoplinStruct.keysof(val).map { |k| JoplinStruct.escurl(k) } : [orig]
       end
       kept = []
       out.keys.select { |k| k.is_a?(String) && k.downcase == "cookie" }.each do |k|

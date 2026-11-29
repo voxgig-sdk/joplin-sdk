@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 // Joplin SDK utility: make_options
 
+require_once __DIR__ . '/../core/Helpers.php';
+
 class JoplinMakeOptions
 {
     private static function to_array_deep(mixed $val): mixed
@@ -21,6 +23,26 @@ class JoplinMakeOptions
             }
         }
         return $val;
+    }
+
+    // The model's options for a feature sit beneath the caller's, key by key: a
+    // key the caller sets replaces the default whole, so a list is never merged.
+    private static function feature_defaults(mixed $cfgfeature, mixed $feature): ?array
+    {
+        if (null !== $feature && !is_array($feature)) {
+            return null;
+        }
+        $out = $feature ?? [];
+        foreach (is_array($cfgfeature) ? $cfgfeature : [] as $name => $fdef) {
+            $dflt = is_array($fdef) ? ($fdef['options'] ?? null) : null;
+            $given = $out[$name] ?? null;
+            if (!is_array($dflt) || (null === $given && true !== ($dflt['active'] ?? null))
+                || (null !== $given && !is_array($given))) {
+                continue;
+            }
+            $out[$name] = array_merge(self::to_array_deep(\Voxgig\Struct\Struct::clone($dflt)), $given ?? []);
+        }
+        return $out;
     }
 
     public static function call(JoplinContext $ctx): array
@@ -42,6 +64,7 @@ class JoplinMakeOptions
         // dumped composer autoload.
         require_once __DIR__ . '/../schema.php';
         require_once __DIR__ . '/../core/Context.php';
+        require_once __DIR__ . '/Fetcher.php';
         $optspec = JoplinSchema::optspec();
 
         $config = $ctx->config ?? [];
@@ -57,9 +80,7 @@ class JoplinMakeOptions
         $cfgclean = $block($cfgopts['clean'] ?? null);
         $specclean = $block(\Voxgig\Struct\Struct::getprop($optspec, 'clean'));
         $cleancfg = JoplinClean::config(array_merge($specclean, $cfgclean, $rawclean));
-        $cleanctx = new JoplinContext([
-            'options' => ['__derived__' => ['clean' => $cleancfg]],
-        ], null);
+        $cleanctx = new JoplinContext(['cleancfg' => $cleancfg], null);
         $rawopts = is_object($options) ? get_object_vars($options)
             : (is_array($options) ? $options : []);
         unset($rawopts['clean']);
@@ -107,7 +128,7 @@ class JoplinMakeOptions
         }
 
         // Preserve system.fetch before merge/validate.
-        $sys_fetch = \Voxgig\Struct\Struct::getpath($options, 'system.fetch');
+        $sys_fetch = JoplinFetcher::systemFetch($options);
 
         // Feature INSTANCES supplied at construction (the station adopt path)
         // are consumed by the constructor's feature-add loop straight from the
@@ -187,8 +208,15 @@ class JoplinMakeOptions
             $opts['feature'] = $fmap;
         }
 
+        $fdefaults = self::feature_defaults($config['feature'] ?? null, $opts['feature'] ?? null);
+        if (null !== $fdefaults) {
+            $opts['feature'] = $fdefaults;
+        }
+
         // Empty [] would be treated as a list and clobber the map under merge;
         // substitute an empty stdClass to preserve map semantics.
+        $cfgopts = JoplinHelpers::empty_maps($cfgopts, $optspec);
+        $opts = JoplinHelpers::empty_maps($opts, $optspec);
         $cfgopts_merge = empty($cfgopts) ? new \stdClass() : $cfgopts;
         $opts_merge = empty($opts) ? new \stdClass() : $opts;
         $merged = \Voxgig\Struct\Struct::merge([(object)[], $cfgopts_merge, $opts_merge]);
@@ -273,35 +301,37 @@ class JoplinMakeOptions
             $opts['system']['fetch'] = $sys_fetch;
         }
 
-        // Resolve the feature add-order: an explicit list order (above) wins;
-        // otherwise order the map test-first, then the remaining names sorted,
-        // so the outcome is deterministic and `test` is always the base.
-        if (count($featureorder) === 0) {
+        // Resolve the feature add-order: an explicit list order (above) wins, and
+        // the names it leaves out follow it test-first, then sorted, so the
+        // outcome is deterministic and `test` is the base transport of a map.
+        {
             $fmap = $opts['feature'] ?? null;
             $names = is_array($fmap)
-                ? array_values(array_filter(array_keys($fmap), 'is_string'))
+                ? array_values(array_filter(array_keys($fmap), function ($n) use ($featureorder) {
+                    return is_string($n) && !in_array($n, $featureorder, true);
+                }))
                 : [];
             sort($names, SORT_STRING);
             if (in_array('test', $names, true)) {
-                $rest = array_values(array_filter($names, function ($n) {
+                $rest = array_merge(['test'], array_values(array_filter($names, function ($n) {
                     return $n !== 'test';
-                }));
-                $featureorder = array_merge(['test'], $rest);
+                })));
             } else {
-                $featureorder = $names;
+                $rest = $names;
             }
             // Station special case, mirroring test's: its transport wrap must
-            // sit immediately outside the base transport (inside retry/cache/
-            // netsim), so map-form activation hoists it to just after test -
-            // or first, when no test entry exists. Without this the sorted
-            // default would init station last and wrap OUTSIDE the recording
-            // features, turning its wire-truth events into fiction.
-            $si = array_search('station', $featureorder, true);
+            // sit immediately outside the base transport (inside every other
+            // transport wrap), so map-form activation hoists it to just after
+            // test - or first, when no test entry exists. Without this the
+            // sorted default would init station last and wrap OUTSIDE the
+            // recording features, turning its wire-truth events into fiction.
+            $si = array_search('station', $rest, true);
             if (false !== $si) {
-                array_splice($featureorder, $si, 1);
-                $ti = array_search('test', $featureorder, true);
-                array_splice($featureorder, false === $ti ? 0 : $ti + 1, 0, ['station']);
+                array_splice($rest, $si, 1);
+                $ti = array_search('test', $rest, true);
+                array_splice($rest, false === $ti ? 0 : $ti + 1, 0, ['station']);
             }
+            $featureorder = array_merge($featureorder, $rest);
         }
 
         // Again over the merged result: the config's own defaults can carry one.
@@ -309,10 +339,10 @@ class JoplinMakeOptions
         unset($merged['clean']);
         JoplinClean::add_options($cleanctx, $merged);
 
-        $opts['__derived__'] = [
-            'clean' => $cleancfg,
-            'featureorder' => $featureorder,
-        ];
+        $opts['__derived__'] = ['featureorder' => $featureorder];
+
+        // Beside the options, not in them: options_map hands them to callers.
+        $ctx->cleancfg = $cleancfg;
 
         return $opts;
     }

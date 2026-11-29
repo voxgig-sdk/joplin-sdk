@@ -4,9 +4,9 @@
  *
  * struct drops the unexpected-key check for a map whose spec node ends
  * up empty - "an empty spec object means the object can be open". An
- * optional key is `['$ONE','$NIL', spec]`, and when the data does not
- * carry that key the validator REMOVES it from the spec node. So a
- * block whose keys are all optional degenerates into an open map
+ * optional key is `['$NOF',{min:1},'$NIL', spec]`, and when the data
+ * does not carry that key the validator REMOVES it from the spec node.
+ * So a block whose keys are all optional degenerates into an open map
  * exactly when the data has none of them, and `{"solar": {"bass": 1}}`
  * validates clean - the one property the whole exercise is for,
  * silently absent in the one case that matters.
@@ -214,11 +214,9 @@ vxstn_val* vxstn_normalize_config(const vxstn_val* raw) {
  * The shape, and the struct bridge
  * =========================================================================*/
 
-/* A FRESH DEEP COPY ON EVERY CALL, and that is not an optimization
- * left undone: struct's validate CONSUMES the spec it walks - it
- * deletes satisfied `$ONE` branches as it goes - so handing it one
- * parsed constant twice validates the second config against a spec the
- * first already ate. Re-parsing the mirror is the copy. */
+/* A fresh deep copy on every call, so no validate that rewrites the
+ * spec it walks can change the shape the next one reads. Re-parsing the
+ * mirror is the copy. */
 vxstn_val* vxstn_config_shape(void) {
   return vxstn_parse_json(VXSTN_CONFIG_SHAPE_JSON, NULL);
 }
@@ -489,7 +487,7 @@ static void userinfo(const vxstn_val* val, const char* path, vxstn_val* secrets)
   vxstn_sb_put(&sb, path);
   vxstn_sb_put(&sb, " is a URL carrying userinfo, which puts a credential in "
                     "the config file; use the proxy feature's `fromEnv` "
-                    "option instead (design 8.6)");
+                    "option instead (§8.6)");
   push_str(secrets, sb.buf);
 }
 
@@ -603,7 +601,7 @@ static void scan(const vxstn_val* node, const char* path, vxstn_val* secrets,
       vxstn_sb_init(&sb);
       vxstn_sb_put(&sb, kpath);
       vxstn_sb_put(&sb, " is a credential-shaped key: station.json holds "
-                        "secret NAMES, never values (design 5.2)");
+                        "secret NAMES, never values (§5.2)");
       push_str(secrets, sb.buf);
       free(kpath);
       continue;
@@ -869,6 +867,10 @@ static void scanconfig(const vxstn_val* cfg, vxstn_val* secrets, vxstn_val* rese
           free(sub);
         }
 
+        sub = joinpath(bpath, "base");
+        userinfo(vxstn_map_get(block, "base"), sub, secrets);
+        free(sub);
+
         /* `options` is passthrough to a generated constructor, so it is
          * the one place a value can hide. */
         sub = joinpath(bpath, "options");
@@ -921,7 +923,7 @@ static char* renamehint(const vxstn_val* cfg) {
     return vxstn_sdup("");
   }
   vxstn_sb_put(&sb, " - the keys are unchanged, an untagged ref IS an api slug "
-                    "(design 3.4)");
+                    "(§3.4)");
   return sb.buf;
 }
 
@@ -953,9 +955,9 @@ static char* joinlist(const vxstn_val* a, const vxstn_val* b) {
  *
  * The design 4.4 workarounds are merged into the SAME error as struct's
  * own: a struct new enough to reject a first-element gap itself reports
- * a DIFFERENT spelling ("to be one of ..."), and the corpus pins the
- * explicit one - so the pinned message is produced here either way, and
- * behaviour is identical whatever struct version is vendored.
+ * a DIFFERENT spelling ("to be at least 1 of ..."), and the corpus pins
+ * the explicit one - so the pinned message is produced here either way,
+ * and behaviour is identical whatever struct version is vendored.
  *
  * Takes the NORMALIZED form. Handing it a raw config is the mistake
  * design 4.2 exists to prevent, so every caller goes through

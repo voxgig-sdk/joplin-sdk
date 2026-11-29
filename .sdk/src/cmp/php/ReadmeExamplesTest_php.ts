@@ -1,5 +1,5 @@
 
-import { cmp, File, Content } from '@voxgig/sdkgen'
+import { cmp, File, Content, fact } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,9 +7,22 @@ import {
 } from '@voxgig/apidef'
 
 
+// A PHP single-quoted literal: no interpolation, whatever the name holds.
+function phpQuote(text: string): string {
+  return "'" + String(text).replace(/[\\']/g, '\\$&') + "'"
+}
+
+
 const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
   const { target } = props
   const { model } = props.ctx$
+  // The root README where the run writes one beside this target, and the
+  // target's own documents where it writes them.
+  const link = fact(target, 'link').readme
+  const own = fact(target, 'phase').readme
+  if ('' === link && !own) {
+    return
+  }
 
   const sdkbase = model.const.Name.toLowerCase() + '_sdk'
   const sdkfile = sdkbase + '.php'
@@ -20,6 +33,14 @@ const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
   const entityLines = Object.values(entity)
     .filter((e: any) => e && e.active !== false)
     .map((e: any) => `        ${JSON.stringify(e.Name)} => ${JSON.stringify(e.name)},`)
+    .join('\n')
+
+  // The declared identity field of each entity that names one other than
+  // `id`, by fixture key: the mock keys a record by it, so the seed does too.
+  const idFieldLines = Object.values(entity)
+    .filter((e: any) => e && e.active !== false &&
+      'string' === typeof e.id?.field && '' !== e.id.field && 'id' !== e.id.field)
+    .map((e: any) => `        ${phpQuote(e.name)} => ${phpQuote(e.id.field)},`)
     .join('\n')
 
   File({ name: 'ReadmeExamplesTest.' + target.ext }, () => {
@@ -68,6 +89,11 @@ class ReadmeExamplesTest extends TestCase
 ${entityLines}
     ];
 
+    // Fixture key => the entity's declared identity field, where it is not "id".
+    private const ID_FIELDS = [
+${idFieldLines}
+    ];
+
     // Documented SDK method names — used only to recognise the NARROW
     // signature/method-table "illustration" class.
     private const METHODS = [
@@ -87,15 +113,19 @@ ${entityLines}
     // these two patterns it could not, so a syntax error in a runnable example
     // would have passed both gates.
     private const FATAL = '/(Call to undefined method|Call to undefined function|Call to a member function|ArgumentCountError|Too few arguments|Undefined constant|Uncaught TypeError|ParseError|Parse error|Allowed memory size|Cannot use object of type)/';
+    // The one error a snippet may leave uncaught: the not-found a test-mode
+    // call gets for a record the mock does not hold.
+    private const UNCAUGHT = '/^(?:FATAL: |PHP Fatal error: +Uncaught |Fatal error: +Uncaught )(.*)$/m';
+    private const NOT_FOUND = '/\\b404\\b|not found/i';
 
     // The three documentation sources this gate covers.
     private function docs(): array
     {
         return [
-            'root README' => __DIR__ . '/../../README.md',
-            'php README' => __DIR__ . '/../README.md',
+${'' === link ? '' : `            'root README' => __DIR__ . '/../${link}',
+`}${own ? `            'php README' => __DIR__ . '/../README.md',
             'php REFERENCE' => __DIR__ . '/../REFERENCE.md',
-        ];
+` : ''}        ];
     }
 
     /**
@@ -238,6 +268,16 @@ ${entityLines}
         $this->assertSame([], $failures, "docs php blocks with syntax errors:\\n" . implode("\\n\\n", $failures));
     }
 
+    /** The one mock record seeded per entity, keyed as the mock keys it. */
+    private static function seedRecord(string $storage): array
+    {
+        $record = ["id" => "test01"];
+        if (isset(self::ID_FIELDS[$storage])) {
+            $record[self::ID_FIELDS[$storage]] = "test01";
+        }
+        return $record;
+    }
+
     /**
      * Build the SDK 'entity' fixture option for the entities a block references,
      * falling back to seeding all entities when none are named.
@@ -247,12 +287,12 @@ ${entityLines}
         $refs = [];
         foreach (self::ENTITIES as $name => $storage) {
             if (preg_match('/\\$client->' . preg_quote($name, '/') . '\\b/', $block)) {
-                $refs[$storage] = ["test01" => ["id" => "test01"]];
+                $refs[$storage] = ["test01" => self::seedRecord($storage)];
             }
         }
         if (empty($refs)) {
             foreach (self::ENTITIES as $storage) {
-                $refs[$storage] = ["test01" => ["id" => "test01"]];
+                $refs[$storage] = ["test01" => self::seedRecord($storage)];
             }
         }
         return ["entity" => $refs];
@@ -261,11 +301,10 @@ ${entityLines}
     /**
      * Rewrite a runnable block into an executable offline test-mode program: the
      * doc's own require of the SDK file is stripped (we require it by absolute
-     * path); any real client constructor (new <Sdk>SDK / <Sdk>SDK::test) becomes
+     * path); any real client constructor (new <Sdk>SDK / <Sdk>SDK::test), its
+     * argument list matched to the parenthesis that balances it, becomes
      * <Sdk>SDK::test(<fixtures>); a block that only uses \\$client gets such a
-     * constructor prepended. (The constructor arg-list match is deliberately
-     * shallow — it does not span nested parens — because runnable op blocks
-     * never build a client inline with a closure argument.)
+     * constructor prepended.
      */
     private function toRunner(string $block, string $sdk): string
     {
@@ -278,7 +317,7 @@ ${entityLines}
             '',
             $body
         );
-        $ctorRe = '/(?:new\\s+' . preg_quote($cls, '/') . '|' . preg_quote($cls, '/') . '::test)(?:\\([^()]*\\))?/';
+        $ctorRe = '/(?:new\\s+' . preg_quote($cls, '/') . '|' . preg_quote($cls, '/') . '::test)(?<args>\\((?:[^()]++|(?&args))*\\))?/';
         if (preg_match($ctorRe, $body)) {
             $body = preg_replace_callback($ctorRe, function () use ($cls, $fixtures) {
                 return $cls . '::test(' . $fixtures . ')';
@@ -294,8 +333,8 @@ ${entityLines}
      * real PHP-level error — even one an error-handling example swallows in a
      * catch (Throwable) and echoes via getMessage(): the captured output is
      * scanned for FATAL either way, so a programming error in a documented
-     * try/catch cannot slip through. Expected domain errors (e.g. "404: Not
-     * found") never match FATAL, so caught not-found cases stay tolerated.
+     * try/catch cannot slip through. An SDK error the snippet leaves uncaught
+     * fails it too, unless it is a not-found.
      */
     public function test_php_examples_run_offline(): void
     {
@@ -351,7 +390,9 @@ ${entityLines}
                     [$seg, $src] = $this->runOutput('php ' . escapeshellarg($paths[$i]));
                     $rc = $src;
                 }
-                if (preg_match(self::FATAL, $seg) === 1) {
+                $uncaught = preg_match(self::UNCAUGHT, $seg, $raised) === 1 &&
+                    preg_match(self::NOT_FOUND, $raised[1]) !== 1;
+                if (preg_match(self::FATAL, $seg) === 1 || $uncaught) {
                     $failures[] = $blk['doc'] . ' #' . $blk['n'] . ' (exit ' . $rc . "):\\n" . $seg . "\\n" . $blk['code'];
                 }
             }
@@ -387,6 +428,9 @@ ${entityLines}
                 $tail = '';
             }
             $window = $tail . $chunk;
+            if (preg_match(self::UNCAUGHT, $chunk) === 1) {
+                $summary .= "\\n" . substr(trim($chunk), 0, 512) . "\\n";
+            }
             if (!$reported && preg_match(self::FATAL, $window, $error, PREG_OFFSET_CAPTURE)) {
                 $summary .= "\\n" . substr($window, max(0, $error[0][1] - 100), 512) . "\\n";
                 $reported = true;

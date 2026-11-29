@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, safeVarName, exampleVarName } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, safeVarName, exampleVarName, matchExampleItems, litString, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -21,7 +21,7 @@ function rbLit(type: any, placeholder: string = 'example'): string {
   if ('BOOLEAN' === k) return 'true'
   if ('ARRAY' === k) return '[]'
   if ('OBJECT' === k) return '{}'
-  return `"${placeholder}"`
+  return litString('rb', placeholder)
 }
 
 
@@ -33,9 +33,16 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
   const authActive = isAuthActive(model)
-  const ctor = authActive
-    ? `${model.const.Name}SDK.new({\n  "apikey" => ENV["${envName(model)}_APIKEY"],\n})`
-    : `${model.const.Name}SDK.new`
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const ctorFields = [
+    ...(authActive ? [`"apikey" => ENV["${envName(model)}_APIKEY"],`] : []),
+    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" => ENV["${envName(model)}_SECRET"],`] : []),
+    ...(0 === svars.length ? [] : [`"server" => {` +
+      svars.map((v: any) => `\n    "${v.name}" => "<${v.name}>",`).join('') + `\n  },`]),
+  ]
+  const ctor = 0 === ctorFields.length
+    ? `${model.const.Name}SDK.new`
+    : `${model.const.Name}SDK.new({${ctorFields.map((f: string) => '\n  ' + f).join('')}\n})`
 
   Content(`\`\`\`ruby
 require_relative "${model.const.Name}_sdk"
@@ -49,27 +56,26 @@ client = ${ctor}
     // Sanitise the local variable name — an entity whose lowercased name is a
     // Ruby keyword (e.g. `self`) would otherwise emit uncompilable code.
     const eVar = exampleVarName(eName.toLowerCase(), 'rb')
-    const opnames = Object.keys(exampleEntity.op || {})
+    const opnames = entityOps(exampleEntity)
     const idF = entityIdField(exampleEntity)
 
     let hasCall = false
 
     if (opnames.includes('list')) {
-      Content(`# List all ${eName.toLowerCase()}s (an Array of entities, one per record; raises on error)
-${eVar}s = client.${eName}.list${rbListArgs(exampleEntity)}
-${eVar}s.each { |item| puts item.data_get }
+      Content(`# List all ${entityItemsPhrase(eName)} (an Array of entities, one per record; raises on error)
+${entityListVar(eVar, 'rb')} = client.${eName}.list${rbListArgs(exampleEntity)}
+${entityListVar(eVar, 'rb')}.each { |item| puts item.data_get }
 `)
       hasCall = true
     }
 
     if (opnames.includes('load')) {
-      const loadItems = opRequestShape(exampleEntity, 'load').items
-        .filter((it: any) => !it.optional || it.name === idF)
+      const loadItems = matchExampleItems(exampleEntity, 'load', idF)
         .sort((a: any, b: any) =>
           (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
       const loadArg = 0 < loadItems.length
         ? `{ ${loadItems.map((it: any) =>
-          `"${it.name}" => ${rbLit(it.type,
+          `${litString('rb', it.name)} => ${rbLit(it.type,
             it.name === idF ? 'example_id' : 'example_' + it.name)}`).join(', ')} }`
         : ''
       Content(`

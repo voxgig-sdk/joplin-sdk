@@ -10,8 +10,8 @@
 -- idiomatic for a single-file Lua rock and for vendoring. SDK-facing
 -- seams follow the generated Lua SDKs' conventions: the transport is a
 -- function returning a (response, err) MULTI-RETURN pair - errors are
--- values, never raised, and this middleware propagates both slots
--- unchanged; client mode is client.mode; per-op state rides the
+-- values, never raised, and this middleware propagates both slots;
+-- client mode is client.mode; per-op state rides the
 -- 'station$' slot on the SDK's own ctx table; hooks are dispatched by
 -- literal method-name lookup, so the adapter is just a table carrying
 -- those method names.
@@ -45,7 +45,7 @@
 
 local M = {}
 
-M.VERSION = '0.0.1'
+M.VERSION = '0.5.0'
 
 
 -- ---------------------------------------------------------------------
@@ -178,6 +178,7 @@ local CODES = {
   'station_secret_error',
   'station_secret_name',
   'station_host_allow',
+  'station_blocked',
   'station_grant_expired',
   'station_wrap_order',
   'station_protocol',
@@ -700,12 +701,28 @@ function M.normalize_descriptor(config, active_features)
   local features = M.list({})
   local fdefs = getk(config, 'feature') or {}
   local factive = type(active_features) == 'table' and active_features or {}
+  -- design 7.4: each row carries the feature's declared schema and its
+  -- transport role.
   for _, fname in ipairs(sortedkeys(fdefs)) do
     local fopts = getk(factive, fname)
-    features[#features + 1] = M.map({
+    local fdef = getk(fdefs, fname)
+    local row = M.map({
       name = fname,
       active = type(fopts) == 'table' and getk(fopts, 'active') == true,
     })
+    for _, key in ipairs({ 'options', 'optspec' }) do
+      if M.ismap(getk(fdef, key)) then
+        row[key] = getk(fdef, key)
+      end
+    end
+    if type(getk(fdef, 'strict')) == 'boolean' then
+      row.strict = getk(fdef, 'strict')
+    end
+    local transport = getk(fdef, 'transport')
+    if transport ~= nil and tostring(transport) ~= '' then
+      row.transport = tostring(transport)
+    end
+    features[#features + 1] = row
   end
 
   local descriptor = M.map({
@@ -786,13 +803,80 @@ function M.load_config(from)
   end
   local text = handle:read('a')
   handle:close()
-  -- A file that is not JSON is a config error, not a raw parser error
-  -- escaping open(): the reader found station.json and could not use
-  -- it, which is exactly what station_config_invalid exists to say.
+  return M.parse_config(text, file)
+end
+
+local function escaped_unit(text, at)
+  if string.sub(text, at, at + 1) ~= '\\u' then
+    return -1
+  end
+  local hex = string.sub(text, at + 2, at + 5)
+  if not string.match(hex, '^%x%x%x%x$') then
+    return -1
+  end
+  return tonumber(hex, 16)
+end
+
+local function high_surrogate(unit)
+  return unit >= 0xD800 and unit <= 0xDBFF
+end
+
+local function low_surrogate(unit)
+  return unit >= 0xDC00 and unit <= 0xDFFF
+end
+
+-- The first closed string literal, quotes included, holding a \u escape
+-- for a surrogate that is not half of an escaped pair. Read by byte: no
+-- byte of a multibyte character is a quote or a backslash.
+local function unpaired_surrogate(text)
+  local start = nil
+  local unpaired = false
+  local i = 1
+  while i <= #text do
+    local c = string.sub(text, i, i)
+    if start == nil then
+      if c == '"' then
+        start = i
+        unpaired = false
+      end
+    elseif c == '"' then
+      if unpaired then
+        return string.sub(text, start, i)
+      end
+      start = nil
+    elseif c == '\\' then
+      local unit = escaped_unit(text, i)
+      if high_surrogate(unit) and low_surrogate(escaped_unit(text, i + 6)) then
+        i = i + 11
+      elseif high_surrogate(unit) or low_surrogate(unit) then
+        unpaired = true
+        i = i + 5
+      else
+        i = i + 1
+      end
+    end
+    i = i + 1
+  end
+  return nil
+end
+
+-- A file that is not JSON is a config error, not a raw parser error
+-- escaping open(). Decoders disagree about an unpaired surrogate escape,
+-- which I-JSON forbids, so the text is scanned before it is decoded.
+function M.parse_config(text, file)
+  local where = 'station.json' .. (file == nil and '' or ' at ' .. file)
+  -- Not every Lua's utf8.len refuses an encoded surrogate.
+  if utf8.len(text) == nil or string.find(text, '\xED[\xA0-\xBF]') then
+    fail('station_config_invalid', where .. ' is not UTF-8')
+  end
+  local literal = unpaired_surrogate(text)
+  if literal ~= nil then
+    fail('station_config_invalid',
+      where .. ' has an unpaired surrogate escape in ' .. literal)
+  end
   local ok, parsed = pcall(json_parse, text)
   if not ok then
-    fail('station_config_invalid',
-      'station.json at ' .. file .. ' is not valid JSON: ' .. tostring(parsed))
+    fail('station_config_invalid', where .. ' is not valid JSON: ' .. tostring(parsed))
   end
   return parsed
 end
@@ -840,6 +924,31 @@ function M.refapi(ref)
     return s
   end
   return string.sub(s, 1, at - 1)
+end
+
+-- The block that governs an instance: its own, else its api's.
+function M.block_of(profile, ref)
+  local own = getk(getk(profile, 'sdk'), ref)
+  if own ~= nil then
+    return own
+  end
+  return getk(getk(profile, 'api'), M.refapi(ref))
+end
+
+-- design 3.5 for a named instance: the block's `options`, then its
+-- `base` (steps 3-6), under the caller's options (step 9), per top-level
+-- key.
+function M.instance_options(block, opts)
+  local out = M.map(shallowcopy(getk(block, 'options')))
+  if getk(block, 'base') ~= nil then
+    out.base = getk(block, 'base')
+  end
+  if type(opts) == 'table' then
+    for k, v in pairs(opts) do
+      out[k] = v
+    end
+  end
+  return out
 end
 
 -- Shallow merge, per key, left to right - each source over the one
@@ -928,7 +1037,7 @@ local function checksecrets(sdk, profile_name)
         'profile "' .. profile_name .. '": instances "' .. prior.ref .. '" and "' ..
         ref .. '" both resolve to secret name "' .. name ..
         '", so they would share one credential; name it explicitly on ' ..
-        'each, or at the api level to share it deliberately (5.1)')
+        'each, or at the api level to share it deliberately (§5.1)')
     end
     if prior == nil then
       seen[name] = { ref = ref, derived = derived }
@@ -1102,6 +1211,69 @@ function M.placeholder_for(slug)
   return '[station:' .. tostring(slug == nil and '' or slug) .. ']'
 end
 
+-- Every UTF-8 byte outside RFC 3986's unreserved set becomes upper-case %XX.
+function M.encode_query_value(value)
+  return (string.gsub(value, '[^A-Za-z0-9%-%._~]', function(c)
+    return string.format('%%%02X', string.byte(c))
+  end))
+end
+
+-- The placeholder's length at byte `at` of the query, each of its bytes
+-- literal or as %XX in either hex case; nil when it is not there.
+local function match_at(query, at, placeholder)
+  local i = at
+  for k = 1, #placeholder do
+    local ch = string.byte(placeholder, k)
+    if string.byte(query, i) == ch then
+      i = i + 1
+    else
+      local hex = string.match(query, '^%%(%x%x)', i)
+      if hex == nil or tonumber(hex, 16) ~= ch then
+        return nil
+      end
+      i = i + 3
+    end
+  end
+  return i - at
+end
+
+-- The placeholder becomes the value in header values and in the URL query,
+-- where an SDK percent-encodes it (any hex case) and the value is encoded in
+-- turn. The path and fragment are never touched. Returns url, headers (a
+-- copy).
+function M.substitute(url, headers, placeholder, value)
+  local out = shallowcopy(headers)
+  if placeholder == '' then
+    return url, out
+  end
+  for h, v in pairs(out) do
+    if type(v) == 'string' then
+      out[h] = replaceall(v, placeholder, value)
+    end
+  end
+
+  local q = type(url) == 'string' and string.find(url, '?', 1, true) or nil
+  local hash = type(url) == 'string' and string.find(url, '#', 1, true) or nil
+  if q == nil or (hash ~= nil and hash < q) then
+    return url, out
+  end
+  local stop = hash or #url + 1
+  local query = string.sub(url, q + 1, stop - 1)
+  local encoded = M.encode_query_value(value)
+  local parts, i = {}, 1
+  while i <= #query do
+    local n = match_at(query, i, placeholder)
+    if n ~= nil then
+      parts[#parts + 1] = encoded
+      i = i + n
+    else
+      parts[#parts + 1] = string.sub(query, i, i)
+      i = i + 1
+    end
+  end
+  return string.sub(url, 1, q) .. table.concat(parts) .. string.sub(url, stop), out
+end
+
 local SecretBroker = {}
 SecretBroker.__index = SecretBroker
 
@@ -1170,15 +1342,45 @@ end
 -- Exact-value scrub, deliberately WITHOUT sekreto's four-character
 -- readability floor (design station.md 7 as revised): on boundaries
 -- where the promise is absolute, every held value is scrubbed whatever
--- its length.
+-- its length. Every form is matched against the original text and the
+-- union of the matches redacted, so no replacement can hide another form.
 function SecretBroker:scrub(text)
-  local out = tostring(text == nil and '' or text)
-  for _, value in ipairs(self.held) do
+  local s = tostring(text == nil and '' or text)
+  local forms = {}
+  for _, held in ipairs(self.held) do
+    local value = tostring(held)
     if value ~= '' then
-      out = replaceall(out, value, '[redacted]')
+      forms[#forms + 1] = value
+      forms[#forms + 1] = M.encode_query_value(value)
     end
   end
-  return out
+  local function reach(at)
+    local stop = at
+    for _, form in ipairs(forms) do
+      if at + #form > stop and string.sub(s, at, at + #form - 1) == form then
+        stop = at + #form
+      end
+    end
+    return stop
+  end
+
+  local parts, i = {}, 1
+  while i <= #s do
+    local stop = reach(i)
+    if stop == i then
+      parts[#parts + 1] = string.sub(s, i, i)
+      i = i + 1
+    else
+      local j = i + 1
+      while j < stop do
+        stop = math.max(stop, reach(j))
+        j = j + 1
+      end
+      parts[#parts + 1] = '[redacted]'
+      i = stop
+    end
+  end
+  return table.concat(parts)
 end
 
 -- Drop caches so the next resolve asks the environment again (rotation
@@ -1293,7 +1495,7 @@ function M.new(opts)
       meta = {
         warn = 'lua station is env-only (no sekreto lua port): provider kind(s) [' ..
           table.concat(missing, ', ') .. '] are not available; secrets are read ' ..
-          'from the process environment only (design 2.2)',
+          'from the process environment only (§2.2)',
       },
     })
   end
@@ -1308,16 +1510,120 @@ end
 -- its options, and a plain-table handle could be flattened to a copy on
 -- the way through - a function passes by reference, so the handle
 -- survives (the perl port's device, for the same reason).
-local function activation(self, fmap, calleropts)
-  local out = shallowcopy(fmap)
-  local entry = shallowcopy(out.station)
-  entry.active = true
-  entry.station = function()
+-- It rides in the SDK's options, which an app may dump: no caller key.
+local function keyless(opts)
+  if type(opts) ~= 'table' then
+    return opts
+  end
+  local out = shallowcopy(opts)
+  out.apikey = nil
+  return out
+end
+
+-- sdkgen's ordered form: a sequence of { name = ..., ... } entries.
+local function feature_list(feature)
+  return type(feature) == 'table' and #feature > 0 and type(feature[1]) == 'table'
+end
+
+-- The caller's own station options, from a feature map or the list.
+local function station_entry_of(feature)
+  if feature_list(feature) then
+    for _, entry in ipairs(feature) do
+      if type(entry) == 'table' and entry.name == 'station' then
+        local own = shallowcopy(entry)
+        own.name = nil
+        return own
+      end
+    end
+    return {}
+  end
+  return shallowcopy(getk(feature, 'station'))
+end
+
+-- A list is init order as given, so station takes its pinned place
+-- itself: straight after `test`, else first.
+local function with_station(feature, own)
+  local entry = station_entry_of(feature)
+  for k, v in pairs(own) do
+    entry[k] = v
+  end
+  if not feature_list(feature) then
+    local out = shallowcopy(feature)
+    out.station = entry
+    return out
+  end
+  local rest, at = {}, 0
+  for _, f in ipairs(feature) do
+    if not (type(f) == 'table' and f.name == 'station') then
+      rest[#rest + 1] = f
+      if at == 0 and type(f) == 'table' and f.name == 'test' then
+        at = #rest
+      end
+    end
+  end
+  entry.name = 'station'
+  table.insert(rest, at + 1, entry)
+  return rest
+end
+
+local function activation(self, feature, calleropts, ident)
+  local own = shallowcopy(ident)
+  own.active = true
+  own.station = function()
     return self
   end
-  entry.calleropts = calleropts
-  out.station = entry
-  return out
+  own.calleropts = keyless(calleropts)
+  return with_station(feature, own)
+end
+
+-- The ref a caller names before construction: an explicit instance, or
+-- an `as` that is a full ref. A bare tag needs the SDK's api, so not.
+local function named_ref(opts)
+  local entry = station_entry_of(getk(opts, 'feature'))
+  local function pick(key)
+    for _, v in ipairs({ getk(opts, key) or false, getk(entry, key) or false }) do
+      if type(v) == 'string' and v ~= '' then
+        return v
+      end
+    end
+    return nil
+  end
+  local ref = pick('instance')
+  if ref == nil then
+    local as = pick('as')
+    if as ~= nil and string.find(as, '$', 1, true) then
+      ref = as
+    end
+  end
+  return ref and (string.gsub(ref, '%$+$', ''))
+end
+
+-- An unnamed connect learns its api from the SDK's config during
+-- construction: too late for the block's options to reach the SDK.
+local function warn_unapplied(self, client, options)
+  local entry = self:_bound_entry(client)
+  local declared = entry and getk(M.block_of(self.profile, entry.slug), 'options')
+  if not M.ismap(declared) then
+    return
+  end
+  local missed = {}
+  for _, key in ipairs(sortedkeys(declared)) do
+    if options[key] == nil then
+      missed[#missed + 1] = key
+    end
+  end
+  if #missed == 0 then
+    return
+  end
+  self:_emit({
+    t = now_ms(), kind = 'station', plugin = entry.slug,
+    meta = {
+      warn = 'instance "' .. entry.slug .. '" declares options ['
+        .. table.concat(missed, ', ') .. '] that reach the SDK only when the '
+        .. 'instance is named before construction; pass { instance: "'
+        .. entry.slug .. '" }',
+    },
+  })
 end
 
 local function construct(self, SDK, opts)
@@ -1325,8 +1631,20 @@ local function construct(self, SDK, opts)
     fail('station_no_plugin', 'station is closed')
   end
   opts = type(opts) == 'table' and opts or {}
+  local ref = named_ref(opts)
+  if ref ~= nil then
+    opts = M.instance_options(M.block_of(self.profile, ref), opts)
+  end
   local options = shallowcopy(opts)
-  options.feature = activation(self, options.feature, opts)
+
+  -- `as` and `instance` are station's own: they ride the feature entry,
+  -- never the SDK's options, which a generated SDK checks as closed.
+  local ident = {}
+  for _, key in ipairs({ 'as', 'instance' }) do
+    ident[key] = options[key]
+    options[key] = nil
+  end
+  options.feature = activation(self, options.feature, opts, ident)
 
   -- The carried adapter rides extend for SDKs generated WITHOUT the
   -- station feature; when the generated class exists the constructor
@@ -1338,16 +1656,21 @@ local function construct(self, SDK, opts)
       extend[i] = f
     end
   end
-  extend[#extend + 1] = M.adapter_feature(self, opts)
+  extend[#extend + 1] = M.adapter_feature(self, keyless(opts))
   options.extend = extend
 
+  local client
   if type(SDK) == 'table' and type(SDK.new) == 'function' then
-    return SDK.new(options)
+    client = SDK.new(options)
+  elseif type(SDK) == 'function' then
+    client = SDK(options)
+  else
+    fail('station_no_plugin', 'connect: not a constructable SDK')
   end
-  if type(SDK) == 'function' then
-    return SDK(options)
+  if ref == nil then
+    warn_unapplied(self, client, options)
   end
-  fail('station_no_plugin', 'connect: not a constructable SDK')
+  return client
 end
 
 -- connect(SDK, opts): station constructs the SDK itself, activating the
@@ -1417,7 +1740,7 @@ function Station:_register(client, config, options, _calleropts, fopts)
   if self.registry[slug] ~= nil then
     fail('station_bound_twice',
       'plugin "' .. slug .. '" is already registered; binding one client ' ..
-      'twice is an error (10.2)')
+      'twice is an error (§10.2)')
   end
 
   local profile_plugin = self.profile.sdk[slug]
@@ -1482,8 +1805,8 @@ end
 -- --- the transport middleware (design station.md 3.3, 5.3) ---
 
 -- ( host-with-port, hostname, path ) from a URL, stdlib patterns only.
--- Mirrors ts URL semantics: host keeps a non-default port, hostname
--- strips it, an empty path reads as '/'.
+-- Mirrors ts URL semantics: the host follows the LAST '@' and keeps a
+-- non-default port, hostname strips the port, an empty path reads as '/'.
 local function parse_url(fullurl)
   local url = type(fullurl) == 'string' and fullurl or ''
   local scheme, authority, path =
@@ -1492,12 +1815,13 @@ local function parse_url(fullurl)
     return '', '', url
   end
   scheme = string.lower(scheme)
-  authority = string.gsub(authority, '^[^@]*@', '')
-  local hostname, port = string.match(authority, '^(.*):(%d+)$')
+  authority = string.gsub(authority, '^.*@', '')
+  local hostname, port = string.match(authority, '^(.*):(%d*)$')
   if hostname == nil then
     hostname = authority
-    port = nil
   end
+  hostname = string.lower(hostname)
+  port = port ~= nil and port ~= '' and tostring(math.tointeger(tonumber(port))) or nil
   local default = scheme == 'http' and '80' or (scheme == 'https' and '443' or '')
   local host = hostname
   if port ~= nil and port ~= default then
@@ -1547,6 +1871,31 @@ function Station:_transport(slug, inner, fctx, fullurl, fetchdef)
     fctx.client.mode or ''
   local live = 'live' == mode
   local profile_plugin = self.profile.sdk[slug]
+  local block = M.block_of(self.profile, slug)
+  local policy = type(block) == 'table' and
+    type(block.policy) == 'table' and block.policy or {}
+
+  -- Policy mode (design station.md 16): `block` is the kill switch, and
+  -- record, replay and mock need the proxy solo mode lacks, so each fails
+  -- closed here as `require` does.
+  local policy_mode = policy.mode
+  if policy_mode == nil or policy_mode == M.NULL then
+    policy_mode = 'live'
+  end
+  if policy_mode ~= 'live' and live then
+    local err
+    if policy_mode == 'block' then
+      err = op_error(fctx, 'station_blocked',
+        'egress denied: plugin "' .. slug .. '" is policy mode "block", ' ..
+        'the kill switch (§16)')
+    else
+      err = op_error(fctx, 'station_no_proxy',
+        'policy mode "' .. tostring(policy_mode) .. '" for plugin "' .. slug ..
+        '" needs an attached proxy, and none is attached')
+    end
+    self:_emit_err(slug, fctx, err)
+    return nil, err
+  end
 
   -- Egress policy (design station.md 16), solo half: the hosts
   -- allowlist is enforced at the seam every request crosses. When a
@@ -1556,8 +1905,7 @@ function Station:_transport(slug, inner, fctx, fullurl, fetchdef)
   -- (design 8.2's rule at the library seam). NOTE the lua SDK's default
   -- luasocket transport follows GET redirects itself and ignores the
   -- redirect slot; an app-supplied system.fetch should honour it.
-  local hosts = type(profile_plugin) == 'table' and
-    type(profile_plugin.policy) == 'table' and profile_plugin.policy.hosts or nil
+  local hosts = policy.hosts
   if type(hosts) ~= 'table' then
     hosts = nil
   end
@@ -1581,6 +1929,8 @@ function Station:_transport(slug, inner, fctx, fullurl, fetchdef)
   end
 
   local senddef = fetchdef
+  local sendurl = fullurl
+  local placed = false
   if hosts ~= nil and live then
     senddef = shallowcopy(senddef)
     senddef.redirect = 'manual'
@@ -1611,13 +1961,15 @@ function Station:_transport(slug, inner, fctx, fullurl, fetchdef)
     end
 
     senddef = shallowcopy(senddef)
-    local headers = shallowcopy(senddef.headers)
-    for h, v in pairs(headers) do
-      if type(v) == 'string' and string.find(v, placeholder, 1, true) ~= nil then
-        headers[h] = replaceall(v, placeholder, value)
-      end
-    end
+    local headers
+    sendurl, headers = M.substitute(fullurl, senddef.headers, placeholder, value)
     senddef.headers = headers
+    placed = sendurl ~= fullurl
+    local defurl = senddef.url
+    if type(defurl) == 'string' then
+      senddef.url = M.substitute(defurl, nil, placeholder, value)
+      placed = placed or senddef.url ~= defurl
+    end
   end
 
   local st = type(fctx) == 'table' and type(fctx['station$']) == 'table' and
@@ -1625,19 +1977,19 @@ function Station:_transport(slug, inner, fctx, fullurl, fetchdef)
   local corr = st ~= nil and st.corr or nil
   local started = now_ms()
 
-  local ok, res, err = pcall(inner, fctx, fullurl, senddef)
+  local ok, res, err = pcall(inner, fctx, sendurl, senddef)
   if not ok then
     -- The transport raised (not the SDK convention, but a wrap must not
-    -- swallow it): record, then re-raise unchanged.
+    -- swallow it): record, then re-raise.
     self:_emit_http(slug, corr, fullurl, senddef, 0, started, 0)
     self:_emit_err(slug, fctx, res)
-    error(res, 0)
+    error(self:_scrubbed(res, placed), 0)
   end
 
   if err ~= nil then
     self:_emit_http(slug, corr, fullurl, senddef, 0, started, 0)
     self:_emit_err(slug, fctx, err)
-    return res, err
+    return res, self:_scrubbed(err, placed)
   end
 
   if res == nil then
@@ -1661,10 +2013,55 @@ function Station:_transport(slug, inner, fctx, fullurl, fetchdef)
   return res, err
 end
 
+-- A transport error may quote its URL, which carries a query-placed value,
+-- and so may the cause an error table holds. Each table along the `cause`
+-- chain has its string fields scrubbed in place; a link whose text still
+-- reads unclean is cut off, and a head comes back as its scrubbed text.
+function Station:_scrubbed(err, placed)
+  if not placed then
+    return err
+  end
+  local seen = {}
+  local parent, link = nil, err
+  while link ~= nil and not seen[link] do
+    seen[link] = true
+    if type(link) == 'table' then
+      for key, val in next, link do
+        if type(val) == 'string' then
+          rawset(link, key, self:redact(val))
+        end
+      end
+    end
+    local clean = self:_scrubbed_text(link)
+    if clean ~= link and parent == nil then
+      return clean
+    elseif clean ~= link then
+      rawset(parent, 'cause', nil)
+      break
+    end
+    parent = link
+    link = type(link) == 'table' and rawget(link, 'cause') or nil
+  end
+  return err
+end
+
+function Station:_scrubbed_text(val)
+  if val == nil or type(val) == 'string' then
+    return val and self:redact(val)
+  end
+  local text = tostring(val)
+  local clean = self:redact(text)
+  return clean == text and val or clean
+end
+
 -- Op events from the hook bridge (design station.md 3 item 3).
+-- PrePoint opens the operation; its first terminal stage alone emits.
 function Station:_op_event(slug, ctx, outcome)
-  local st = type(ctx) == 'table' and type(ctx['station$']) == 'table' and
-    ctx['station$'] or {}
+  local st = type(ctx) == 'table' and ctx['station$'] or nil
+  if type(st) ~= 'table' or st.closed then
+    return
+  end
+  st.closed = true
 
   -- ctx.op is the SDK's resolved Operation: name + entity, with '_' as
   -- the generated Lua SDKs' absence sentinel (core/context resolve_op).
@@ -2042,6 +2439,41 @@ end
 -- generated make_options CLONES options.extend, and the cloned table is
 -- the instance whose methods actually run. The station handle is a
 -- function field for the same reason (function refs survive the clone).
+-- The generated constructor adds the active features, test first and the
+-- rest by name, and only then the carried adapter, at its anchor or else
+-- last.
+function M.adapter_anchor(fmap)
+  if type(fmap) ~= 'table' then
+    return {}
+  end
+  local names = {}
+  if feature_list(fmap) then
+    for _, entry in ipairs(fmap) do
+      if type(entry) == 'table' and type(entry.name) == 'string'
+          and 'station' ~= entry.name and entry.active == true then
+        names[#names + 1] = entry.name
+      end
+    end
+  else
+    for name, entry in pairs(fmap) do
+      if type(name) == 'string' and 'station' ~= name and type(entry) == 'table'
+          and entry.active == true then
+        names[#names + 1] = name
+      end
+    end
+    table.sort(names)
+  end
+  for _, name in ipairs(names) do
+    if 'test' == name then
+      return { __after__ = 'test' }
+    end
+  end
+  if #names == 0 then
+    return {}
+  end
+  return { __before__ = names[1] }
+end
+
 function M.adapter_feature(station, calleropts)
   local feature = {
     name = 'station',
@@ -2052,13 +2484,7 @@ function M.adapter_feature(station, calleropts)
       return station
     end,
     _calleropts = calleropts,
-
-    -- feature_add reads _options for positioning: immediately after the
-    -- test feature's base transport (design station.md 3.3). When test
-    -- is absent from the add order this is a no-op append, which for a
-    -- bare SDK still lands the wrap immediately outside the base
-    -- transport.
-    _options = { __after__ = 'test' },
+    _options = M.adapter_anchor(type(calleropts) == 'table' and calleropts.feature or nil),
   }
 
   function feature.get_name(self)

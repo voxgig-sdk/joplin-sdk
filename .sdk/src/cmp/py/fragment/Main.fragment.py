@@ -49,8 +49,8 @@ class ProjectNameSDK:
 
         # Add features in the resolved order (make_options puts an explicit
         # list order first, else defaults to test-first). Ordering matters: the
-        # `test` feature installs the base mock transport and the transport
-        # features (retry/cache/netsim/proxy/ratelimit) wrap whatever is
+        # `test` feature installs the base mock transport and the features
+        # whose model declares `transport: 'wrap'` wrap whatever is
         # current, so `test` must be added before them to sit at the base.
         # Extension feature INSTANCES come from the RAW construction
         # options - extend is consumed exactly once, here. make_options
@@ -60,28 +60,42 @@ class ProjectNameSDK:
         extend = options.get("extend") if isinstance(options, dict) else None
         if not isinstance(extend, list):
             extend = []
+        def fname_of(f):
+            return f.get("name") if isinstance(f, dict) else getattr(f, "name", None)
+
+        def is_active(fname):
+            fopts = helpers.to_map((feature_opts or {}).get(fname))
+            return fopts is not None and fopts.get("active") is True
+
+        placed = []
         if feature_opts is not None:
             featureorder = vs.getpath(self.options, "__derived__.featureorder")
             if isinstance(featureorder, list):
                 for fname in featureorder:
-                    fopts = helpers.to_map(feature_opts.get(fname))
-                    if fopts is not None and fopts.get("active") is True:
+                    if is_active(fname):
                         # An active name with no generated feature class is
                         # legal when an extend-supplied instance carries that
-                        # name (station's adopt path): the instance is added
-                        # below, positioned by its own __after__ entry, so
-                        # skip it here rather than add a BaseFeature stray
-                        # that would silently shift feature positions.
-                        if not _has_feature(fname) and any(
-                            fname == (f.get("name") if isinstance(f, dict)
-                                      else getattr(f, "name", None))
-                            for f in extend
-                        ):
+                        # name (station's adopt path): the instance takes the
+                        # slot the order gives its name.
+                        carried = None if _has_feature(fname) else next(
+                            (f for f in extend if fname == fname_of(f)), None)
+                        if carried is not None:
+                            placed.append(carried)
+                            utility.feature_add(self._rootctx, carried)
                             continue
                         utility.feature_add(self._rootctx, _make_feature(fname))
 
-        # Add extension features.
+        # An extend feature is active by its option, else by its own flag.
+        def ext_active(f):
+            fopts = helpers.to_map((feature_opts or {}).get(fname_of(f)))
+            if fopts is not None and fopts.get("active") is not None:
+                return fopts.get("active") is True
+            own = f.get("active") if isinstance(f, dict) else getattr(f, "active", None)
+            return own is True
+
         for f in extend:
+            if any(f is p for p in placed) or not ext_active(f):
+                continue
             if isinstance(f, dict) or (hasattr(f, "get_name") and callable(f.get_name)):
                 utility.feature_add(self._rootctx, f)
 
@@ -90,8 +104,6 @@ class ProjectNameSDK:
             utility.feature_init(self._rootctx, f)
 
         utility.feature_hook(self._rootctx, "PostConstruct")
-
-        # #BuildFeatures
 
     @property
     def options(self):
@@ -187,6 +199,12 @@ class ProjectNameSDK:
         if isinstance(uh, dict):
             for k, v in uh.items():
                 ctx.spec.headers[k] = v
+
+        # A raw request has no point to declare its response type, so it asks
+        # for the JSON it reads: an API that negotiates on Accept otherwise
+        # answers in its own default format. A caller's own accept wins.
+        if not any(str(k).lower() == "accept" for k in ctx.spec.headers):
+            ctx.spec.headers["accept"] = "application/json"
 
         _, err = utility.prepare_auth(ctx)
         if err is not None:
@@ -312,8 +330,8 @@ class ProjectNameSDK:
     # as a top-level `errors` array, so status alone would report a failed
     # query as ok.
     #
-    # NOTE: like direct, this bypasses the feature pipeline — no retry,
-    # ratelimit or paging features apply.
+    # NOTE: like direct, this bypasses the feature pipeline: no feature
+    # hook runs on this path.
     def graphql(self, query, variables=None, ctrl=None):
         if not self._op_allowed("graphql"):
             return self._op_denied("graphql")

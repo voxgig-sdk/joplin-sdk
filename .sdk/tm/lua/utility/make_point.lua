@@ -94,18 +94,22 @@ local function make_point_util(ctx)
       'Operation "' .. op.name .. '" has no endpoint definitions.')
   end
 
-  if #op.points == 1 then
+  local reqselector, selector
+  if op.input == "data" then
+    reqselector = ctx.reqdata
+    selector = ctx.data
+  else
+    reqselector = ctx.reqmatch
+    selector = ctx.match
+  end
+
+  -- A lone point still needs the call's action to agree with its own; the
+  -- selection below refuses a mismatch either way.
+  if #op.points == 1 and
+      vs.getprop(reqselector, "$action") ==
+        vs.getprop(vs.getprop(op.points[1], "select"), "$action") then
     ctx.point = op.points[1]
   else
-    local reqselector, selector
-    if op.input == "data" then
-      reqselector = ctx.reqdata
-      selector = ctx.data
-    else
-      reqselector = ctx.reqmatch
-      selector = ctx.match
-    end
-
     local point = nil
     local matched = false
     for i = 1, #op.points do
@@ -155,6 +159,30 @@ local function make_point_util(ctx)
       local unmatched_action = nil
       if reqselector ~= nil then
         unmatched_action = vs.getprop(reqselector, "$action")
+      end
+      local acting = {}
+      for _, cand in ipairs(unmatched_action ~= nil and op.points or {}) do
+        if unmatched_action == vs.getprop(vs.getprop(cand, "select"), "$action") then
+          acting[#acting + 1] = cand
+        end
+      end
+      if #acting > 0 then
+        local missing, seen = {}, {}
+        for _, cand in ipairs(acting) do
+          local exist = vs.getprop(vs.getprop(cand, "select"), "exist")
+          for _, ek in ipairs(type(exist) == "table" and exist or {}) do
+            local key = tostring(ek)
+            if vs.getprop(reqselector, key) == nil and vs.getprop(selector, key) == nil
+                and not seen[key] then
+              seen[key] = true
+              missing[#missing + 1] = key
+            end
+          end
+        end
+        return nil, ctx:make_error("point_no_match",
+          'Operation "' .. op.name .. '" action "' .. vs.stringify(unmatched_action) ..
+          '" has no endpoint whose required fields are all given (missing: ' ..
+          table.concat(missing, ", ") .. ').')
       end
       if unmatched_action ~= nil then
         return nil, ctx:make_error("point_action_invalid",

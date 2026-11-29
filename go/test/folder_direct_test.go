@@ -34,26 +34,15 @@ func TestFolderDirect(t *testing.T) {
 			return
 		}
 		if setup.live {
-			for _, _liveKey := range []string{"folder01"} {
-				if v := setup.idmap[_liveKey]; v == nil {
-					liveMiss(t, folderDirectLiveStrict, "Live test blocked: needs %s via JOPLIN_TEST_FOLDER_ENTID", _liveKey)
-					return
-				}
-			}
+			livePace()
 		}
 		client := setup.client
 
-		params := map[string]any{}
-		if setup.live {
-			params["id"] = setup.idmap["folder01"]
-		} else {
-			params["id"] = "direct01"
-		}
 
 		result, err := client.Direct(map[string]any{
-			"path":   "folders/{id}/notes",
+			"path":   "folders",
 			"method": "GET",
-			"params": params,
+			"params": map[string]any{},
 		})
 		if setup.live {
 			if err != nil {
@@ -89,17 +78,6 @@ func TestFolderDirect(t *testing.T) {
 			if len(*setup.calls) != 1 {
 				t.Fatalf("expected 1 call, got %d", len(*setup.calls))
 			}
-			call := (*setup.calls)[0]
-			if initMap, ok := call["init"].(map[string]any); ok {
-				if initMap["method"] != "GET" {
-					t.Fatalf("expected method GET, got %v", initMap["method"])
-				}
-			}
-			if url, ok := call["url"].(string); ok {
-				if !strings.Contains(url, "direct01") {
-					t.Fatalf("expected url to contain direct01, got %v", url)
-				}
-			}
 		}
 	})
 
@@ -117,12 +95,7 @@ func TestFolderDirect(t *testing.T) {
 			return
 		}
 		if setup.live {
-			for _, _liveKey := range []string{"folder01"} {
-				if v := setup.idmap[_liveKey]; v == nil {
-					liveMiss(t, folderDirectLiveStrict, "Live test blocked: needs %s via JOPLIN_TEST_FOLDER_ENTID", _liveKey)
-					return
-				}
-			}
+			livePace()
 		}
 		client := setup.client
 
@@ -130,9 +103,8 @@ func TestFolderDirect(t *testing.T) {
 		query := map[string]any{}
 		if setup.live {
 			listParams := map[string]any{}
-			listParams["id"] = setup.idmap["folder01"]
 			listResult, listErr := client.Direct(map[string]any{
-				"path":   "folders/{id}/notes",
+				"path":   "folders",
 				"method": "GET",
 				"params": listParams,
 			})
@@ -247,7 +219,7 @@ func folderDirectSetup(mockres any) *folderDirectSetupResult {
 		} {
 			mergedOpts[k] = v
 		}
-		client := sdk.NewJoplinSDK(mergedOpts)
+		client := newClient(mergedOpts)
 
 		idmap := map[string]any{}
 		if entidRaw, ok := env["JOPLIN_TEST_FOLDER_ENTID"]; ok {
@@ -276,7 +248,7 @@ func folderDirectSetup(mockres any) *folderDirectSetupResult {
 		}, nil
 	}
 
-	client := sdk.NewJoplinSDK(map[string]any{
+	client := newClient(map[string]any{
 		"base": "http://localhost:8080",
 		"system": map[string]any{
 			"fetch": (func(string, map[string]any) (map[string]any, error))(mockFetch),

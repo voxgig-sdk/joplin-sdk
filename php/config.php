@@ -56,7 +56,7 @@ class JoplinConfig
             'now' => '`$FUNCTION`',
             'onEntry' => '`$FUNCTION`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'none',
         ],
                 "idempotency" => [
@@ -78,7 +78,7 @@ class JoplinConfig
           'optspec' => [
             'keygen' => '`$FUNCTION`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'none',
         ],
                 "metrics" => [
@@ -87,8 +87,9 @@ class JoplinConfig
           ],
           'optspec' => [
             'now' => '`$FUNCTION`',
+            'sink' => '`$FUNCTION`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'none',
         ],
                 "paging" => [
@@ -98,6 +99,7 @@ class JoplinConfig
             'cursorParam' => 'cursor',
             'firstVar' => 'first',
             'limitParam' => 'limit',
+            'next' => 'auto',
             'pageParam' => 'page',
             'startPage' => 1,
           ],
@@ -105,20 +107,20 @@ class JoplinConfig
             'limit' => '`$NUMBER`',
             'ops' => '`$LIST`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'none',
         ],
                 "ratelimit" => [
           'options' => [
             'active' => false,
-            'burst' => 5,
             'rate' => 5,
           ],
           'optspec' => [
+            'burst' => '`$NUMBER`',
             'now' => '`$FUNCTION`',
             'sleep' => '`$FUNCTION`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'wrap',
         ],
                 "retry" => [
@@ -142,7 +144,7 @@ class JoplinConfig
             'jitter' => '`$BOOLEAN`',
             'sleep' => '`$FUNCTION`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'wrap',
         ],
                 "station" => [
@@ -157,7 +159,7 @@ class JoplinConfig
             'url' => '',
           ],
           'optspec' => [],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'wrap',
         ],
                 "test" => [
@@ -168,7 +170,7 @@ class JoplinConfig
             'entity' => '`$MAP`',
             'net' => '`$MAP`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'base',
         ],
                 "timeout" => [
@@ -181,7 +183,7 @@ class JoplinConfig
             'now' => '`$FUNCTION`',
             'setTimer' => '`$FUNCTION`',
           ],
-          'strict' => false,
+          'strict' => true,
           'transport' => 'wrap',
         ],
             ],
@@ -196,9 +198,9 @@ class JoplinConfig
           'content-type' => 'application/json',
         ],
                 "entity" => [
-                    "folder" => [],
-                    "note" => [],
-                    "tag" => [],
+                    "folder" => (object)[],
+                    "note" => (object)[],
+                    "tag" => (object)[],
                 ],
             ],
             "entity" => [
@@ -313,6 +315,9 @@ class JoplinConfig
                   ],
                   'rename' => [],
                   'transform' => [
+                    'page' => [
+                      'more' => '`body.has_more`',
+                    ],
                     'req' => '`reqdata`',
                     'res' => '`body.items`',
                   ],
@@ -360,6 +365,9 @@ class JoplinConfig
                   ],
                   'rename' => [],
                   'transform' => [
+                    'page' => [
+                      'more' => '`body.has_more`',
+                    ],
                     'req' => '`reqdata`',
                     'res' => '`body.items`',
                   ],
@@ -721,6 +729,9 @@ class JoplinConfig
                   ],
                   'rename' => [],
                   'transform' => [
+                    'page' => [
+                      'more' => '`body.has_more`',
+                    ],
                     'req' => '`reqdata`',
                     'res' => '`body.items`',
                   ],
@@ -768,6 +779,9 @@ class JoplinConfig
                   ],
                   'rename' => [],
                   'transform' => [
+                    'page' => [
+                      'more' => '`body.has_more`',
+                    ],
                     'req' => '`reqdata`',
                     'res' => '`body.items`',
                   ],
@@ -1061,6 +1075,9 @@ class JoplinConfig
                   ],
                   'rename' => [],
                   'transform' => [
+                    'page' => [
+                      'more' => '`body.has_more`',
+                    ],
                     'req' => '`reqdata`',
                     'res' => '`body.items`',
                   ],
@@ -1108,6 +1125,9 @@ class JoplinConfig
                   ],
                   'rename' => [],
                   'transform' => [
+                    'page' => [
+                      'more' => '`body.has_more`',
+                    ],
                     'req' => '`reqdata`',
                     'res' => '`body.items`',
                   ],

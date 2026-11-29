@@ -40,6 +40,9 @@ type LiveStep = {
 
 class LiveBlocked extends Error {}
 
+// The SDK fetcher's code for a write a GET-only run refused unsent.
+const GETONLY_CODE = 'fetch_getonly_block'
+
 // The account answered, but holds no record the step could act on.
 class LiveEmpty extends Error {}
 
@@ -119,10 +122,12 @@ async function runLiveSteps(
           record({ id: step.id, state: 'passed', attempted, requests })
         }
         catch (error) {
+          const refused = GETONLY_CODE === (error as any)?.code
           const state: LiveState = error instanceof LiveEmpty ? 'empty'
-            : error instanceof LiveBlocked ? 'blocked' : 'failed'
+            : error instanceof LiveBlocked || refused ? 'blocked' : 'failed'
           record({ id: step.id, state, attempted, requests,
-            reason: 'failed' === state ? failureReason(error) : (error as Error).message })
+            reason: refused ? 'Refused by the GET-only guard' :
+              'failed' === state ? failureReason(error) : (error as Error).message })
         }
         if (attempted && (options.delayMs || 0) > 0) {
           await new Promise(resolve => setTimeout(resolve, options.delayMs))
@@ -173,8 +178,13 @@ function assertLiveReport(report: LiveReport): void {
   }
 }
 
-// An account with no record for a step to read skips in either mode.
+// An account with no record for a step to read skips in either mode, as
+// does a run that leaves out every step, or has none to run.
 function settleLiveReport(report: LiveReport, settle: LiveSettle = {}): void {
+  if (report.excluded === report.planned && null != settle.t) {
+    return settle.t.skip('Live coverage incomplete: ' +
+      (0 === report.planned ? 'the flow has no step to run' : liveSummary(report)))
+  }
   if (liveIncomplete(report)) {
     if (false !== settle.strict || null == settle.t) return assertLiveReport(report)
     return settle.t.skip('Live coverage incomplete (main.kit.test.live.strict is false): ' +
@@ -190,7 +200,10 @@ function liveSummary(report: LiveReport): string {
       (result.reason ? ' (' + result.reason + ')' : '')).join('; ')
 }
 
-function createLiveTransport(timeoutMs = 30000) {
+const timedOut = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+
+// timeoutMs bounds the wait for headers; bodyMs, from then, the body's arrival.
+function createLiveTransport(timeoutMs = 30000, bodyMs = 300000) {
   let context: LiveContext | undefined
   const requests: LiveContext['requests'] = []
   const nativeFetch = globalThis.fetch
@@ -199,6 +212,11 @@ function createLiveTransport(timeoutMs = 30000) {
     enter(next: LiveContext) { context = next },
     fetch: async (input: any, init?: any) => {
       const url = new URL(String(input))
+      const method = String(init?.method || 'GET').toUpperCase()
+      if ('TRUE' === process.env.VOXGIG_GETONLY_GUARD && 'GET' !== method) {
+        throw Object.assign(new Error('[GET-ONLY GUARD] blocked ' + method + ' ' + url.pathname),
+          { code: GETONLY_CODE })
+      }
       // A credential can travel as the agent (auth.name), so only whether
       // the request carried one is recorded, never its value.
       const request: LiveRequest = {
@@ -209,9 +227,17 @@ function createLiveTransport(timeoutMs = 30000) {
       context?.requests.push(request)
       context?.attempted()
       if (!context) console.log('LIVE REQUEST ' + JSON.stringify(request))
-      const timeout = AbortSignal.timeout(timeoutMs)
-      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
-      const response = await nativeFetch(input, { ...init, signal })
+      const control = new AbortController()
+      const signal = init?.signal ? AbortSignal.any([init.signal, control.signal]) : control.signal
+      const waiting = setTimeout(() => control.abort(timedOut()), timeoutMs)
+      let response: Response
+      try {
+        response = await nativeFetch(input, { ...init, signal })
+      }
+      finally {
+        clearTimeout(waiting)
+      }
+      setTimeout(() => control.abort(timedOut()), bodyMs).unref()
       request.status = response.status
       const type = response.headers.get('content-type')
       if (type) request.type = type.split(';')[0].trim()

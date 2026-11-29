@@ -66,6 +66,40 @@ static bool mo_true(voxgig_value* v) {
   return voxgig_is_bool(v) && voxgig_as_bool(v);
 }
 
+// The model's options for a feature sit beneath the caller's, key by key: a
+// key the caller sets replaces the default whole, so a list is never merged.
+static void mo_feature_defaults(voxgig_value* opts, voxgig_value* cfgfeature) {
+  voxgig_value* feature = getp(opts, "feature");
+  if (!voxgig_is_map(cfgfeature) || (voxgig_is_map(opts) && !voxgig_is_map(feature) &&
+      NULL != voxgig_map_get(voxgig_as_map(opts), "feature") && !voxgig_is_null(feature))) {
+    return;
+  }
+  voxgig_value* out = voxgig_is_map(feature) ? feature : NULL;
+  voxgig_map* cm = voxgig_as_map(cfgfeature);
+  for (size_t i = 0; i < cm->len; i++) {
+    const char* name = cm->entries[i].key;
+    voxgig_value* dflt = getp(cm->entries[i].value, "options");
+    voxgig_value* given = NULL == out ? NULL : voxgig_map_get(voxgig_as_map(out), name);
+    if (NULL != given && voxgig_is_null(given)) given = NULL;
+    if (!voxgig_is_map(dflt) || (NULL == given && !mo_true(getp(dflt, "active"))) ||
+        (NULL != given && !voxgig_is_map(given))) {
+      continue;
+    }
+    voxgig_value* merged = v_clone(dflt);
+    if (NULL != given) {
+      voxgig_map* gm = voxgig_as_map(given);
+      for (size_t g = 0; g < gm->len; g++) {
+        setp(merged, gm->entries[g].key, voxgig_retain(gm->entries[g].value));
+      }
+    }
+    if (NULL == out) {
+      out = v_map();
+      setp(opts, "feature", out);
+    }
+    setp(out, name, merged);
+  }
+}
+
 static bool mo_namechar(char c) {
   return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || '_' == c;
 }
@@ -81,11 +115,11 @@ static void mo_append(char** out, size_t* len, size_t* cap, const char* s, size_
 }
 
 /* A templated base URL takes each {name} from options.server. An empty value
- * cannot make a working URL, so construction stops, as a rust or zig panic
- * does, except in test mode, where it becomes test-<name>. */
-static void mo_resolve_base(voxgig_value* opts, voxgig_value* config) {
+ * cannot make a working URL, so construction is refused, except in test mode,
+ * where it becomes test-<name>. */
+static bool mo_resolve_base(voxgig_value* opts, voxgig_value* config, PNError** err) {
   const char* base = get_str(opts, "base");
-  if (NULL == base || NULL == strchr(base, '{')) return;
+  if (NULL == base || NULL == strchr(base, '{')) return true;
 
   bool testmode = mo_true(getpath2(opts, "test", "active"))
     || mo_true(getpath3(opts, "feature", "test", "active"));
@@ -121,20 +155,26 @@ static void mo_resolve_base(voxgig_value* opts, voxgig_value* config) {
       mo_append(&out, &len, &cap, "test-", 5);
       mo_append(&out, &len, &cap, name, nlen);
     } else {
-      fprintf(stderr, "%s: the server variable '%s' is required: the API base URL is '%s'"
-              " - pass cmap(1, \"server\", cmap(1, \"%s\", v_str(\"...\"))) in the SDK options\n",
-              sdkname, name, base, name);
-      fflush(stderr);
-      abort();
+      const char* fmt = "%s: the server variable '%s' is required: the API base URL is '%s'"
+        " - pass cmap(1, \"server\", cmap(1, \"%s\", v_str(\"...\"))) in the SDK options";
+      int mlen = snprintf(NULL, 0, fmt, sdkname, name, base, name);
+      char* msg = (char*)malloc((size_t)mlen + 1);
+      snprintf(msg, (size_t)mlen + 1, fmt, sdkname, name, base, name);
+      if (err) *err = pn_error_new("server_var_required", msg);
+      free(msg);
+      free(name);
+      free(out);
+      return false;
     }
     free(name);
     i = j + 1;
   }
   setp(opts, "base", v_str(out));
   free(out);
+  return true;
 }
 
-voxgig_value* make_options_util(Context* ctx) {
+voxgig_value* make_options_util(Context* ctx, PNError** err) {
   voxgig_value* options = voxgig_is_map(ctx->options) ? ctx->options : voxgig_new_map();
 
   // Merge custom utility overrides onto the utility object.
@@ -196,6 +236,8 @@ voxgig_value* make_options_util(Context* ctx) {
   voxgig_value* cfgopts = to_map(getp(config, "options"));
   if (!voxgig_is_map(cfgopts)) cfgopts = voxgig_new_map();
 
+  mo_feature_defaults(opts, getp(config, "feature"));
+
   /* THE OPTION SPEC IS GENERATED, NOT WRITTEN HERE.
    *
    * Built from the model: `main.kit.optspec` for the standard options, plus
@@ -210,20 +252,19 @@ voxgig_value* make_options_util(Context* ctx) {
   voxgig_value* optspec = shared_optspec();
 
   /* The secret registry exists BEFORE validation, fed from the raw input.
-   * Its block is shared by pointer: what is registered into `cleanopts`
-   * here is what `opts.__derived__.clean` carries out below. */
+   * Its block is shared by pointer: what is registered here is what the
+   * context's `cleancfg` carries out below. */
   voxgig_value* cleancfg = clean_make_config(voxgig_merge(
     clist(4, v_map(), voxgig_clone(getp(optspec, "clean")),
           mo_clean_block(cfgopts), mo_clean_block(opts)),
     VOXGIG_MAXDEPTH));
-  voxgig_value* cleanopts = cmap(1, "__derived__", cmap(1, "clean", v_share(cleancfg)));
-  clean_add_sensitive_opts(cleanopts, mo_without(opts, "clean", NULL));
+  clean_add_sensitive_cfg(cleancfg, mo_without(opts, "clean", NULL));
   voxgig_value* valueblocks[2] = { cfgopts, opts };
   for (int b = 0; b < 2; b++) {
     voxgig_list* rawvals =
       voxgig_as_list(clean_split_values(getpath2(valueblocks[b], "clean", "values")));
     for (size_t i = 0; i < rawvals->len; i++) {
-      clean_add_opts(cleanopts, voxgig_as_string(rawvals->items[i]));
+      clean_add_cfg(cleancfg, voxgig_as_string(rawvals->items[i]));
     }
   }
 
@@ -236,7 +277,34 @@ voxgig_value* make_options_util(Context* ctx) {
    * the shared config and inherited by every client built afterwards. */
   voxgig_value* mergelist = clist(3, v_map(), voxgig_clone(cfgopts), v_share(opts));
   voxgig_value* merged = voxgig_merge(mergelist, VOXGIG_MAXDEPTH);
-  voxgig_value* validated = voxgig_validate(merged, optspec, NULL);
+  voxgig_injection* vinj = voxgig_inj_new(NULL, NULL);
+  vinj->mode = 0;
+  voxgig_release(vinj->errs);
+  vinj->errs = voxgig_new_list();
+  voxgig_value* validated = voxgig_validate(merged, optspec, vinj);
+  voxgig_list* verrs = voxgig_as_list(vinj->errs);
+  if (0 < verrs->len) {
+    size_t mlen = strlen("invalid options: ") + 1;
+    for (size_t i = 0; i < verrs->len; i++) {
+      const char* e = voxgig_is_string(verrs->items[i]) ? voxgig_as_string(verrs->items[i]) : "";
+      mlen += strlen(e) + 3;
+    }
+    char* msg = (char*)malloc(mlen);
+    strcpy(msg, "invalid options: ");
+    for (size_t i = 0; i < verrs->len; i++) {
+      if (0 < i) strcat(msg, " | ");
+      strcat(msg, voxgig_is_string(verrs->items[i]) ? voxgig_as_string(verrs->items[i]) : "");
+    }
+    voxgig_value* cleaned = clean_cfg(cleancfg, v_str(msg));
+    if (err) {
+      *err = pn_error_new("options_invalid",
+        voxgig_is_string(cleaned) ? voxgig_as_string(cleaned) : "invalid options");
+    }
+    free(msg);
+    voxgig_inj_free(vinj);
+    return NULL;
+  }
+  voxgig_inj_free(vinj);
   if (voxgig_is_map(validated)) {
     opts = validated;
   }
@@ -256,19 +324,27 @@ voxgig_value* make_options_util(Context* ctx) {
     }
   }
 
-  mo_resolve_base(opts, config);
+  if (!mo_resolve_base(opts, config, err)) return NULL;
 
-  // Resolve the feature add-order: an explicit list order (above) wins;
-  // otherwise order the map test-first, then the remaining names sorted, so
-  // the outcome is deterministic and `test` is always the base transport.
-  if (voxgig_as_list(feature_order)->len == 0) {
+  // Resolve the feature add-order: an explicit list order (above) wins, and
+  // the names it leaves out follow it test-first, then sorted, so the outcome
+  // is deterministic and `test` is the base transport of a map.
+  {
     voxgig_value* fmap = getp(opts, "feature");
     if (v_is_map(fmap)) {
       voxgig_map* fm = voxgig_as_map(fmap);
-      size_t fn = fm->len;
+      voxgig_list* given = voxgig_as_list(feature_order);
+      size_t gn = given->len;
+      const char** names = (const char**)malloc(sizeof(char*) * (fm->len + 1));
+      size_t fn = 0;
+      for (size_t i = 0; i < fm->len; i++) {
+        bool listed = false;
+        for (size_t g = 0; g < gn; g++) {
+          if (0 == strcmp(voxgig_as_string(given->items[g]), fm->entries[i].key)) listed = true;
+        }
+        if (!listed) names[fn++] = fm->entries[i].key;
+      }
       if (fn > 0) {
-        const char** names = (const char**)malloc(sizeof(char*) * fn);
-        for (size_t i = 0; i < fn; i++) names[i] = fm->entries[i].key;
         qsort(names, fn, sizeof(char*), mo_cmp_cstr);
         bool has_test = false;
         for (size_t i = 0; i < fn; i++) {
@@ -278,11 +354,11 @@ voxgig_value* make_options_util(Context* ctx) {
           voxgig_list_push(voxgig_as_list(feature_order), v_str("test"));
         }
         // Station special case, mirroring test's: its transport wrap must
-        // sit immediately outside the base transport (inside retry/cache/
-        // netsim), so map-form activation hoists it to just after test -
-        // or first, when no test entry exists. Without this the sorted
-        // default would init station last and wrap OUTSIDE the recording
-        // features, turning its wire-truth events into fiction.
+        // sit immediately outside the base transport (inside every other
+        // transport wrap), so map-form activation hoists it to just after
+        // test - or first, when no test entry exists. Without this the
+        // sorted default would init station last and wrap OUTSIDE the
+        // recording features, turning its wire-truth events into fiction.
         for (size_t i = 0; i < fn; i++) {
           if (strcmp(names[i], "station") == 0) {
             voxgig_list_push(voxgig_as_list(feature_order), v_str("station"));
@@ -293,16 +369,18 @@ voxgig_value* make_options_util(Context* ctx) {
             voxgig_list_push(voxgig_as_list(feature_order), v_str(names[i]));
           }
         }
-        free(names);
       }
+      free(names);
     }
   }
 
-  setp(opts, "__derived__",
-       cmap(2, "clean", v_share(cleancfg), "featureorder", feature_order));
+  setp(opts, "__derived__", cmap(1, "featureorder", feature_order));
+
+  // Beside the options, not in them: options_map hands them to callers.
+  ctx->cleancfg = v_share(cleancfg);
 
   // Again over the merged result: the config's own defaults can carry one.
-  clean_add_sensitive_opts(opts, mo_without(opts, "clean", "__derived__"));
+  clean_add_sensitive_cfg(cleancfg, mo_without(opts, "clean", "__derived__"));
 
   return opts;
 }

@@ -8,26 +8,29 @@
  *
  * A port of the canonical typescript/src sources. TIER C SCOPE
  * (design station.md 2.2, 10.1): solo only - no wire client, no proxy
- * attachment; SECRETS ARE ENV-ONLY, and this library says so: there is
- * no sekreto C port, so the broker reads the process environment
- * directly under the envkey of the secret name (voxgig_solardemo.apikey
- * -> VOXGIG_SOLARDEMO_APIKEY, the same mapping sekreto's envkey()
- * defines and the one the generated SDKs already document). It grows no
- * second provider: a profile whose chain names any other store gets a
- * warning event at open, not a silent partial implementation. And NO
- * station.json FILE LOOKUP: configuration arrives in code (pass the
- * config JSON to vxstn_open), which keeps the vendored surface small.
- * The permanent fix for secrets is a sekreto C port, contributed to
- * sekreto (design station.md 18).
+ * attachment - and NO station.json FILE LOOKUP: configuration arrives in
+ * code (pass the config JSON to vxstn_open), which keeps the vendored
+ * surface small. A caller that reads station.json itself passes its text.
  *
- * The library is standalone C (C99 + POSIX getenv/clock): it carries
- * its own tiny JSON value model (vxstn_val) because the canonical
- * serializer needs one anyway and the C SDKs' voxgig_value machinery
- * ships inside each generated SDK, not as a reusable library (design
- * station.md 10.1). ONE DEPENDENCY, and the design sanctions it (4, 9):
- * voxgig/struct validates the config grammar, at open() rather than
- * only under test, and rides the same vendoring path this library does
- * - a generated C SDK already carries it at utility/struct/. The generated station feature (sdkgen-station's
+ * SECRETS RESOLVE THROUGH SEKRETO'S C PORT, vendored at c/vendor/sekreto
+ * (design station.md 5, 10). The profile's chain reaches sekreto
+ * verbatim and `env` is its default. The four built-in kinds - env,
+ * memory, dotenv, file - need nothing more; a plugin kind such as
+ * minivault resolves only when the caller links its object and hands its
+ * definition in vxstn_open_opts.plugins, and a chain naming one that was
+ * not handed in fails open() with sekreto's refusal. Built with
+ * VXSTN_ENV_ONLY, as the sdkgen-station payload is, the broker reads the
+ * process environment under the envkey of the secret name instead, and
+ * says so in status() and with a warning event at open.
+ *
+ * The library is C99 + POSIX (getenv/clock): it carries its own tiny
+ * JSON value model (vxstn_val) because the canonical serializer needs one
+ * anyway and the C SDKs' voxgig_value machinery ships inside each
+ * generated SDK, not as a reusable library (design station.md 10.1). TWO
+ * DEPENDENCIES, both the design's (4, 9, 10): voxgig/struct validates the
+ * config grammar at open() - a generated C SDK already carries it at
+ * utility/struct/ - and voxgig/sekreto resolves secrets, its C core built
+ * on voxgig/plugin's C host. The generated station feature (sdkgen-station's
  * tm/c/feature/station.c) is the bridge: it serializes the SDK's
  * embedded config to JSON, registers here, and delegates transport
  * middleware decisions (require-proxy, host policy, secret value,
@@ -50,9 +53,10 @@
  * registry; design station.md 9.2 vendors tier-C libraries through the
  * tm overlay), and its SDK Makefile compiles every feature source by
  * wildcard, so the sources are: voxgig_station.{h,c}, voxgig_station_int.h,
- * voxgig_station_{shape,feature,factory}.c and the generated
+ * voxgig_station_{shape,feature,factory,secrets}.c and the generated
  * config_shape.h. Edit HERE first, then refresh the vendored copy - the
- * files must stay byte-identical.
+ * files must stay byte-identical, apart from the VXSTN_ENV_ONLY define
+ * the copy of voxgig_station_int.h carries.
  */
 
 #ifndef VOXGIG_STATION_H
@@ -62,7 +66,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VXSTN_VERSION "0.0.1"
+#define VXSTN_VERSION "0.5.0"
 
 /* =========================================================================
  * Errors (design station.md 14): <subject>_<condition>, absence as
@@ -153,6 +157,12 @@ void vxstn_val_free(vxstn_val* v);
  * errmsg is non-NULL. Null parses to VXSTN_NULL. */
 vxstn_val* vxstn_parse_json(const char* text, char** errmsg);
 
+/* station.json text, parsed. NULL + *err station_config_invalid when the
+ * text is not UTF-8, is not JSON, or holds an unpaired surrogate escape,
+ * which I-JSON forbids: decoders disagree about one, so the text is
+ * scanned before it is decoded. Owned. */
+vxstn_val* vxstn_parse_config(const char* text, vxstn_error** err);
+
 /* =========================================================================
  * Canonical serialization (design station.md 4): UTF-8, object keys
  * sorted bytewise (strcmp compares as unsigned char, which IS byte
@@ -181,20 +191,30 @@ char* vxstn_envtoken(const char* name); /* owned */
 char* vxstn_secretname_default(const char* slug); /* owned */
 
 /* Is this a well-formed secret name? sekreto's grammar: dot-separated
- * segments of [a-z0-9_]+ (restated here because there is no sekreto C
- * port to import it from; the grammar is sekreto's, pinned by its
- * spec). */
+ * segments of [a-z0-9_]+, restated so these identity functions build
+ * without sekreto; the `secretname` corpus section pins the two
+ * together. */
 bool vxstn_validname(const char* name);
 
 /* The environment-variable key for a name: api.token -> API_TOKEN
- * (sekreto's envkey mapping - the one store mapping an env-only library
- * legitimately carries, because it is the mapping it reads by). NULL +
+ * (sekreto's envkey mapping, which the env-only build reads by). NULL +
  * *err (station_secret_error) for a malformed name. */
 char* vxstn_envkey(const char* name, vxstn_error** err); /* owned */
 
 /* The inert credential placeholder: "[station:<slug>]" (well under the
  * generated prepare_auth's 1024-byte header buffer). */
 char* vxstn_placeholder(const char* slug); /* owned */
+
+/* Every UTF-8 byte outside RFC 3986's unreserved set becomes upper-case
+ * %XX. */
+char* vxstn_encode_query_value(const char* value); /* owned */
+
+/* The placeholder becomes the value in string header values and in the
+ * URL query, where it may arrive percent-encoded (either hex case) and
+ * the value goes in strictly encoded; the path and fragment are never
+ * touched. An owned map { url, headers }, the headers a copy. */
+vxstn_val* vxstn_substitute(const char* url, const vxstn_val* headers,
+                            const char* placeholder, const char* value);
 
 /* =========================================================================
  * Descriptor (design station.md 4): a view over the SDK's embedded
@@ -231,6 +251,15 @@ vxstn_val* vxstn_resolve_profile(const vxstn_val* config,
                                  const char* profile_name,
                                  vxstn_error** err);
 
+/* The block that governs an instance in a resolved profile: its own,
+ * else its api's. Borrowed; NULL when neither level declares one. */
+const vxstn_val* vxstn_block_of(const vxstn_val* profile, const char* ref);
+
+/* design 3.5 for a named instance: the block's `options`, then its
+ * `base` (steps 3-6), under the caller's `opts` (step 9), per top-level
+ * key. Owned. */
+vxstn_val* vxstn_instance_options(const vxstn_val* block, const vxstn_val* opts);
+
 /* =========================================================================
  * The config grammar, as data (design station.md 4). Stage 5.
  *
@@ -243,8 +272,8 @@ vxstn_val* vxstn_resolve_profile(const vxstn_val* config,
  * CONTAINERS AT ALL, and unexpected-key detection is live at every
  * level.
  *
- * Validation is voxgig/struct's - the second runtime dependency, and
- * the only one besides the environment this tier reads secrets from.
+ * Validation is voxgig/struct's - one of the two runtime dependencies,
+ * sekreto the other.
  * =========================================================================*/
 
 /* Materialize every documented default into a COPY of `raw`; the input
@@ -262,10 +291,9 @@ vxstn_val* vxstn_normalize_config(const vxstn_val* raw);
  * URL userinfo). */
 vxstn_val* vxstn_validate_config(const vxstn_val* normalized, vxstn_error** err);
 
-/* A FRESH DEEP COPY of spec/config-shape.json on every call: struct's
- * validate CONSUMES the spec it walks (it deletes satisfied `$ONE`
- * branches), so one parsed constant cannot serve two validations.
- * Owned. */
+/* A fresh deep copy of spec/config-shape.json on every call, so no
+ * validate that rewrites the spec it walks can change the shape the next
+ * one reads. Owned. */
 vxstn_val* vxstn_config_shape(void);
 
 /* The mirrored shape bytes (src/config_shape.h, generated by `make
@@ -449,6 +477,13 @@ typedef struct vxstn_open_opts {
    * there is nothing to switch off. Kept so a caller that writes
    * `load: false` for its js sibling is not refused here. */
   bool no_load;
+  /* The sekreto plugin kinds a chain may name beyond the four built in:
+   * each a `Definition*` such as sek_plugin_minivault() from
+   * vendor/sekreto/plugins/sekretoplugins.h, whose object the caller
+   * links. A list rather than a registry, as sekreto's own plugins
+   * option is, so a core that names none links no crypto. */
+  void* const* plugins;
+  size_t plugincount;
 } vxstn_open_opts;
 
 /* Ambient instance (design station.md 10.2): open() is the idempotent
@@ -545,6 +580,13 @@ bool vxstn_require_proxy(vxstn_station* st);
 bool vxstn_host_allowed(vxstn_station* st, const char* name,
                         const char* fullurl, bool* has_policy);
 
+/* Policy mode (design station.md 16): NULL when the instance may send
+ * live traffic, else the code a live request fails with: station_blocked
+ * for `block`, the kill switch, and station_no_proxy for record, replay
+ * and mock, which need the proxy solo mode lacks. *msg (owned) carries
+ * the message. */
+const char* vxstn_mode_refusal(vxstn_station* st, const char* name, char** msg);
+
 /* The instance's isolation rung: "R1" | "none" (borrowed; NULL when the
  * INSTANCE NAME is unknown). Injection happens only on R1 - and,
  * adapter-side, only in live mode: never into mock transports
@@ -552,12 +594,13 @@ bool vxstn_host_allowed(vxstn_station* st, const char* name,
 const char* vxstn_rung(vxstn_station* st, const char* name);
 
 /* Resolve the secret value for a registered plugin (override beats
- * cache beats environment). ENV-ONLY, keeping sekreto's miss-vs-error
- * distinction (design 5.2): an unset variable is
- * station_secret_no_value; a set-but-empty variable is a present
- * (empty) value; station_secret_error is reserved for malformed names,
- * because the environment cannot "fail to answer". Returns a BORROWED
- * value (held privately by the broker), or NULL + *err. */
+ * cache beats the provider chain), keeping sekreto's miss-vs-error
+ * distinction (design 5.2): a name no store holds is
+ * station_secret_no_value; a store that could not answer - a wrong vault
+ * passphrase, an unreadable file - is station_secret_error with
+ * sekreto's message, and the chain never falls through past it. The
+ * empty string is a value. Returns a BORROWED value (held privately by
+ * the broker), or NULL + *err. */
 const char* vxstn_secret_value(vxstn_station* st, const char* name,
                                vxstn_error** err);
 
@@ -568,7 +611,8 @@ const char* vxstn_secret_value(vxstn_station* st, const char* name,
 void vxstn_hoist(vxstn_station* st, const char* name, const char* value);
 
 /* The next correlation id ("c1", "c2", ...), owned. Correlates op and
- * http events (design station.md 3 item 3). */
+ * http events (design station.md 3 item 3), and opens the operation for
+ * vxstn_emit_op. */
 char* vxstn_next_corr(vxstn_station* st);
 
 /* Op outcome from the SDK result (design station.md 3 item 3): no
@@ -598,7 +642,9 @@ void vxstn_emit_http(vxstn_station* st, const char* slug, const char* corr,
 void vxstn_emit_err(vxstn_station* st, const char* slug, const char* corr,
                     const char* code, const char* message);
 
-/* Operation event from the hook bridge. */
+/* Operation event from the hook bridge. PrePoint opens the operation and
+ * its first terminal stage alone emits: a correlation vxstn_next_corr did
+ * not open, or one already closed, emits nothing. */
 void vxstn_emit_op(vxstn_station* st, const char* slug, const char* corr,
                    const char* entity, const char* op, const char* outcome,
                    int64_t duration_ms);
@@ -621,8 +667,8 @@ int vxstn_tap(vxstn_station* st, vxstn_tap_fn fn, void* ud);
 void vxstn_untap(vxstn_station* st, int tap_id);
 
 /* { mode: "solo", profile, plugins: [{slug, rung}], events: {buffered,
- * dropped}, secrets: "env-only" } - env-only stated where an operator
- * will read it (design 2.2). Owned. */
+ * dropped} }, plus secrets: "env-only" in a VXSTN_ENV_ONLY build -
+ * stated where an operator will read it (design 2.2). Owned. */
 vxstn_val* vxstn_status(vxstn_station* st);
 
 /* Every LIVE INSTANCE, and EXHAUSTIVE - auto-tagged entries are not
@@ -642,11 +688,12 @@ vxstn_val* vxstn_descriptor_of(vxstn_station* st, const char* name,
 char* vxstn_canonical_descriptor(vxstn_station* st, const char* name,
                                  vxstn_error** err);
 
-/* Exact-value scrub of every value the broker ever held (owned). */
+/* Exact-value scrub of every value the broker ever held, and of its
+ * query-encoded form (owned). */
 char* vxstn_redact(vxstn_station* st, const char* text);
 
-/* Drop the secret cache so the next resolve asks the environment again
- * (rotation support, design 5.3). */
+/* Drop the secret caches, station's and sekreto's, so the next resolve
+ * asks the provider chain again (rotation support, design 5.3). */
 void vxstn_refresh_secrets(vxstn_station* st);
 
 /* The resolved profile's DECLARED entry for an instance name (borrowed;
@@ -680,7 +727,7 @@ void* vxstn_sdk(vxstn_station* st, const char* name, vxstn_error** err);
 /* An UNCACHED client of a declared instance, registered under an
  * auto-assigned integer tag - the per-request or test-double case.
  * `overrides` (may be NULL) is merged over the block's options, and its
- * `feature` map over the composed one. */
+ * `feature`, a map or sdkgen's list, joins the 8.3 merge last. */
 void* vxstn_create(vxstn_station* st, const char* name, const vxstn_val* overrides,
                    vxstn_error** err);
 
@@ -739,7 +786,8 @@ const char* vxstn_declared_ref(vxstn_station* st, const char* name);
 
 /* The inverted binding (design 3.1): the options map a generated
  * constructor accepts, with the station activation entry and the
- * instance name in it. `instance` is OPTIONAL (NULL) and LEADING.
+ * instance name in it. `instance` is OPTIONAL (NULL) and LEADING; a
+ * named instance's block options sit under `extra` (design 3.5).
  * The station HANDLE does not ride the map - a C value tree holds JSON,
  * not pointers - so the generated feature binds to the ambient instance
  * or to a handle the host gives it. Owned. */

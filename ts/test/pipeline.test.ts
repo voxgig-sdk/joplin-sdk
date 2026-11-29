@@ -348,6 +348,34 @@ describe('pipeline:feature order', () => {
 })
 
 
+describe('pipeline:makeOptions', () => {
+
+  test('clients built from one options object keep its maps and see its edits', () => {
+    const probe = { x: 1 }
+    const testopts = { active: true }
+    const options: any = { entity: { probe }, feature: { test: testopts } }
+
+    const first = new JoplinSDK(options)
+    strictEqual(options.entity.probe, probe)
+    strictEqual(options.feature.test, testopts)
+
+    probe.x = 2
+    const second = new JoplinSDK(options)
+    strictEqual(second.options().entity.probe.x, 2)
+    strictEqual(first.options().entity.probe.x, 1)
+  })
+
+  test('a config option does not reach the caller\'s maps', () => {
+    const options: any = { entity: { probe: { x: 1 } } }
+    const ctx = { utility: stdutil, options, config: { options: { entity: { probe: { y: 5 } } } } } as any
+    const o = (stdutil as any).makeOptions(ctx)
+    strictEqual(o.entity.probe.x, 1)
+    strictEqual(o.entity.probe.y, 5)
+    deepStrictEqual(options, { entity: { probe: { x: 1 } } })
+  })
+})
+
+
 // A cookie credential as prepareAuth writes it: `<scheme>=K` for the probe
 // key, with no scheme prefix and nothing else in the bag.
 const COOKIE_PAIR = /^[^=;]+=K$/
@@ -517,7 +545,7 @@ describe('pipeline:result helpers', () => {
     const secret = 'PIPELINE-SECRET-a1b2c3d4e5f6'
     const text = 'x'.repeat(150) + secret + 'y'.repeat(100)
     const ctx = base({
-      options: { __derived__: { clean: { active: true, keys: [], values: [], mask: '[redacted]', hint: 0, min: 4 } } },
+      cleancfg: { active: true, keys: [], values: [], mask: '[redacted]', hint: 0, min: 4 },
       spec: { headers: { 'user-agent': 'Probe ' + secret } },
       response: { body: 'body', json: async () => { throw Object.assign(new SyntaxError('bad json'), { text }) } },
       result: { status: 200, headers: { 'content-type': 'text/html' } },
