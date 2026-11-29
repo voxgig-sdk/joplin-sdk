@@ -136,7 +136,11 @@ func MakeConfig() map[string]any {
 					"secret": "",
 					"url": "",
 				},
-				"optspec": map[string]any{},
+				"optspec": map[string]any{
+					"as": "`$STRING`",
+					"calleropts": "`$MAP`",
+					"station": "`$ANY`",
+				},
 				"strict": true,
 				"transport": "wrap",
 			},

@@ -161,7 +161,11 @@ def make_config():
           "secret": "",
           "url": "",
         },
-        "optspec": {},
+        "optspec": {
+          "as": "`$STRING`",
+          "calleropts": "`$MAP`",
+          "station": "`$ANY`",
+        },
         "strict": True,
         "transport": "wrap",
       },

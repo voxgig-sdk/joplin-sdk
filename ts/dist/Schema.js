@@ -528,7 +528,24 @@ const OPTSPEC = {
                         ""
                     ],
                     "`$NIL`"
-                ]
+                ],
+                "as": [
+                    "`$NOF`",
+                    {
+                        "min": 1
+                    },
+                    "`$STRING`",
+                    "`$NIL`"
+                ],
+                "calleropts": [
+                    "`$NOF`",
+                    {
+                        "min": 1
+                    },
+                    "`$MAP`",
+                    "`$NIL`"
+                ],
+                "station": "`$ANY`"
             },
             "`$NIL`"
         ],

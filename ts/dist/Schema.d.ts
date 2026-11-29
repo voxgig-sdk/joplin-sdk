@@ -241,6 +241,9 @@ declare const OPTSPEC: {
             register?: undefined;
             secret?: undefined;
             url?: undefined;
+            as?: undefined;
+            calleropts?: undefined;
+            station?: undefined;
         } | {
             active: (string | {
                 min: number;
@@ -266,6 +269,13 @@ declare const OPTSPEC: {
             url: (string | string[] | {
                 min: number;
             })[];
+            as: (string | {
+                min: number;
+            })[];
+            calleropts: (string | {
+                min: number;
+            })[];
+            station: string;
             min?: undefined;
         })[];
         test: (string | {

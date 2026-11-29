@@ -105,7 +105,11 @@ declare class Config {
                 secret: string;
                 url: string;
             };
-            optspec: {};
+            optspec: {
+                as: string;
+                calleropts: string;
+                station: string;
+            };
             strict: boolean;
             transport: string;
         };

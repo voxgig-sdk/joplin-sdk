@@ -652,6 +652,15 @@ Station control surface binding for outbound integrations.
 | `secret` | `''` |
 | `url` | `''` |
 
+| Option | Type |
+|---|---|
+| `as` | string |
+| `calleropts` | map |
+| `station` | any |
+
+These take no default: the feature behaves one way when you supply them and
+another when you do not.
+
 **Usage**
 
 Set `feature.station.active` to true in the client options, and override any option above in the same entry. Every option keeps

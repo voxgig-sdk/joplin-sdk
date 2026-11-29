@@ -754,6 +754,12 @@ Station control surface binding for outbound integrations.
 | `secret` | `''` |
 | `url` | `''` |
 
+| Option | Type |
+|---|---|
+| `as` | string |
+| `calleropts` | map |
+| `station` | any |
+
 Set `feature.station.active` to enable it, then override any of the options above.
 
 `station` wraps the transport, so its position among the other
