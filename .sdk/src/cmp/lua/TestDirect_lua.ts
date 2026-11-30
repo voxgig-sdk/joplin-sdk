@@ -1,5 +1,6 @@
 
 import {
+  KIT,
   Model,
   ModelEntity,
   nom,
@@ -11,13 +12,49 @@ import {
   File,
   cmp,
   snakify,
-  isAuthActive, envName, envToken,
-  serverVarEnv,
-  serverVariables,
+  isAuthActive,
   pointParts,
+  pointSlash,
+  pointPlaceholders,
+  liveStrict,
+  liveStrictNote,
+  pointIsGraphql,
+  graphqlDirectSkip,
+  liveExampleIds,
+  directPoint,
+  liveQueryExamples,
+  liveEntity,
+  liveDirectGetOnly, liveExcludedLines, liveExcludedSummary, LIVE_GETONLY_ENV,
+  liveDirectDiscovery,
+  fact,
 } from '@voxgig/sdkgen'
 
 import { formatLuaValue } from './utility_lua'
+
+
+// Blocked without the ids its request needs, rather than sent with nil.
+// A GET-only live run excludes a test needing an id that only a write gives.
+function getOnlyKeysBlock(model: any, entity: any, test: string, keys: string[]): string {
+  return liveDirectGetOnly(model, entity, test, keys).map((miss) =>
+    `    if setup.live and os.getenv(${formatLuaValue(LIVE_GETONLY_ENV)}) == "TRUE" and setup.idmap[${formatLuaValue(miss.key)}] == nil then
+      print(${formatLuaValue(liveExcludedLines({ excluded: [miss] })[0])})
+      pending(${formatLuaValue(liveExcludedSummary({ excluded: [miss] }))})
+      return
+    end
+`).join('')
+}
+
+
+function liveKeysBlock(keys: string[], entidEnvVar: string): string {
+  return 0 === keys.length ? '' : `    if setup.live then
+      for _, _live_key in ipairs({${keys.map((k) => JSON.stringify(k)).join(', ')}}) do
+        if setup.idmap[_live_key] == nil then
+          runner.live_miss(pending, LIVE_STRICT, "Live test blocked: needs " .. _live_key .. " via ${entidEnvVar}")
+        end
+      end
+    end
+`
+}
 
 
 function normalizePathParams(
@@ -63,29 +100,30 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const model: Model = ctx$.model
 
   const target = props.target
-  const entity: ModelEntity = props.entity
+  const entity: ModelEntity = liveEntity(ctx$, props.entity)
 
-  const PROJECTNAME = envName(model)
+  const ENVVAR = fact(model.main[KIT], 'env')
 
   const authActive = isAuthActive(model)
+  const authSecret = authActive && fact(model.main[KIT], 'auth').secret
   const apikeyEnvEntry = authActive
-    ? `\n    ["${PROJECTNAME}_APIKEY"] = "",`
+    ? `\n    ["${ENVVAR.apikey}"] = "",${authSecret ? `\n    ["${ENVVAR.secret}"] = "",` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `\n      apikey = env["${PROJECTNAME}_APIKEY"],`
+    ? `\n      apikey = env["${ENVVAR.apikey}"],${authSecret ? `\n      secret = env["${ENVVAR.secret}"],` : ''}`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
   // impossible to construct without values: makeOptions raises rather than
   // request a URL with a literal `{account_id}` in it. So the live suite
   // takes them from the environment the same way it takes the apikey.
-  const svars = serverVariables(model)
+  const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
-    .map((v: any) => `\n    ["${serverVarEnv(PROJECTNAME, v.name)}"] = ${formatLuaValue(v.dflt)},`).join('')
+    .map((v: any) => `\n    ["${ENVVAR.server[v.name]}"] = ${formatLuaValue(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
       server = {${svars
       .map((v: any) => `
-        ["${v.name}"] = env["${serverVarEnv(PROJECTNAME, v.name)}"],`).join('')}
+        ["${v.name}"] = env["${ENVVAR.server[v.name]}"],`).join('')}
       },`
 
   const opnames = Object.keys(entity.op || {})
@@ -99,20 +137,15 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const loadOp = entity.op?.load
   const listOp = entity.op?.list
 
-  const loadPoint = loadOp?.points?.[0]
-  const loadPath = loadPoint ? normalizePathParams(pointParts(loadPoint), loadPoint?.g?.params || [], loadPoint?.r?.param) : ''
+  const loadPoint = directPoint(entity, 'load')
+  const loadPath = loadPoint ? normalizePathParams(pointParts(loadPoint), loadPoint?.g?.params || [], loadPoint?.r?.param) + pointSlash(loadPoint) : ''
   const allLoadParams = loadPoint?.g?.params || []
   // Some upstream OpenAPI specs declare a parameter as `in: path` even when
   // that path has no `{name}` placeholder for it. Only path params that
   // actually appear in the URL template should drive direct-test path-param
   // setup and URL-substitution asserts; otherwise the SDK silently drops
   // them and the URL-includes assert fails.
-  const _pathPlaceholders = new Set<string>()
-  for (const part of pointParts(loadPoint)) {
-    if (typeof part === 'string' && part.startsWith('{') && part.endsWith('}')) {
-      _pathPlaceholders.add(part.slice(1, -1))
-    }
-  }
+  const _pathPlaceholders = new Set<string>(pointPlaceholders(loadPoint))
   const _renameMap = (loadPoint?.r?.param || {}) as Record<string, string>
   const _renamedPlaceholders = new Set<string>()
   for (const ph of _pathPlaceholders) {
@@ -124,16 +157,13 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const loadParams = allLoadParams.filter((p: any) =>
     _renamedPlaceholders.has(p.n) || _renamedPlaceholders.has(p.or))
 
-  const listPoint = listOp?.points?.[0]
-  const listPath = listPoint ? normalizePathParams(pointParts(listPoint), listPoint?.g?.params || [], listPoint?.r?.param) : ''
+  const listPoint = directPoint(entity, 'list')
+  const listPath = listPoint ? normalizePathParams(pointParts(listPoint), listPoint?.g?.params || [], listPoint?.r?.param) + pointSlash(listPoint) : ''
   const listParams = listPoint?.g?.params || []
 
   // Required query params with spec-provided examples — needed in live mode.
-  const loadQuery = loadPoint?.g?.query || []
-  const loadLiveQueryEntries = loadQuery
-    .filter((q: any) => q.r && undefined !== q.ex && null !== q.ex)
-  const loadLiveQueryLines = loadLiveQueryEntries
-    .map((q: any) => `      query["${q.n}"] = ${JSON.stringify(q.ex)}`)
+  const loadLiveQueryLines = liveQueryExamples(loadPoint)
+    .map(([name, ex]) => `      query["${name}"] = ${formatLuaValue(ex)}`)
     .join('\n')
 
   const loadAllHaveExamples =
@@ -143,7 +173,15 @@ const TestDirect = cmp(function TestDirect(props: any) {
     ? loadParams.map((p: any) => `      params["${p.n}"] = ${JSON.stringify(p.ex)}`).join('\n')
     : ''
 
-  const entidEnvVar = `${PROJECTNAME}_TEST_${envToken(entity.name)}_ENTID`
+  const entidEnvVar = ENVVAR.entid[entity.name]
+
+  const exampleIds = liveExampleIds(entity)
+  const listLiveQueryLines = liveQueryExamples(listPoint)
+    .map(([name, ex]) => `      query["${name}"] = ${formatLuaValue(ex)}\n`).join('')
+
+  // The *_ENTID key a live test reads a parameter's value from.
+  const liveKey = (param: any): string =>
+    ('id' === param.n ? entity.name : param.n.replace(/_id$/, '')) + '01'
 
   File({ name: entity.name + '_direct_test.' + target.ext }, () => {
 
@@ -155,26 +193,28 @@ local sdk = require("${model.name}_sdk")
 local helpers = require("core.helpers")
 local runner = require("test.runner")
 
+${liveStrictNote(liveStrict(model, target.name), '--')}
+local LIVE_STRICT = ${liveStrict(model, target.name)}
+
+local function live_ok(result, err)
+  if err ~= nil or type(result) ~= "table" or result["err"] ~= nil or not result["ok"] then
+    return false
+  end
+  local status = helpers.to_int(result["status"])
+  return status >= 200 and status < 300
+end
+
 describe("${entity.Name}Direct", function()
 `)
 
-    if (hasList && listPoint) {
-      const listLiveIdKeys: string[] = listParams.map((lp: any) => {
-        return lp.n === 'id'
-          ? entity.name + '01'
-          : lp.n.replace(/_id$/, '') + '01'
-      })
-      const listSkipBlock = listLiveIdKeys.length > 0
-        ? `    if setup.live then
-      for _, _live_key in ipairs({${listLiveIdKeys.map(k => `"${k}"`).join(', ')}}) do
-        if setup.idmap[_live_key] == nil then
-          pending("live test needs " .. _live_key .. " via *_ENTID env var (synthetic IDs only)")
-          return
-        end
-      end
-    end
-`
-        : ''
+    if (hasList && pointIsGraphql(listPoint)) {
+      Content(`  it("should direct-list-${entity.name}", function()
+    pending("${graphqlDirectSkip('list', entity.name)}")
+  end)
+
+`)
+    }
+    else if (hasList && listPoint) {
       Content(`  it("should direct-list-${entity.name}", function()
     local setup = ${entity.name}_direct_setup({
       { id = "direct01" },
@@ -185,58 +225,37 @@ describe("${entity.Name}Direct", function()
       pending(_reason or "skipped via sdk-test-control.json")
       return
     end
-${listSkipBlock}    local client = setup.client
+${getOnlyKeysBlock(model, entity, 'direct-list-' + entity.name, listParams.map(liveKey))}${liveKeysBlock(listParams.map(liveKey), entidEnvVar)}    if setup.live then
+      runner.live_pace()
+    end
+    local client = setup.client
 
-`)
-
-      if (listParams.length > 0) {
-        Content(`    local params = {}
-`)
-        for (const lp of listParams) {
-          const key = lp.n === 'id'
-            ? entity.name + '01'
-            : lp.n.replace(/_id$/, '') + '01'
-          Content(`    if setup.live then
-      params["${lp.n}"] = setup.idmap["${key}"]
+    local params = {}
+    local query = {}
+${listLiveQueryLines ? '    if setup.live then\n' + listLiveQueryLines + '    end\n' : ''}`)
+      listParams.forEach((lp: any, i: number) => {
+        Content(`    if setup.live then
+      params["${lp.n}"] = setup.idmap["${liveKey(lp)}"]
     else
-      params["${lp.n}"] = "direct01"
+      params["${lp.n}"] = "direct0${i + 1}"
     end
 `)
-        }
-        Content(`
+      })
+      Content(`
     local result, err = client:direct({
       path = "${listPath}",
       method = "GET",
       params = params,
+      query = query,
     })
-`)
-      } else {
-        Content(`
-    local result, err = client:direct({
-      path = "${listPath}",
-      method = "GET",
-      params = {},
-    })
-`)
-      }
-
-      Content(`    if setup.live then
-      -- Live mode is lenient: synthetic IDs frequently 4xx and the list-
-      -- response shape varies wildly across public APIs. Skip rather than
-      -- fail when the call doesn't return a usable list.
-      if err ~= nil then
-        pending("list call failed (likely synthetic IDs against live API): " .. tostring(err))
-        return
+    if setup.live then
+      if not live_ok(result, err) then
+        runner.live_miss(pending, LIVE_STRICT, "Live list failed: " .. runner.live_describe(result, err))
       end
-      if not result["ok"] then
-        pending("list call not ok (likely synthetic IDs against live API)")
-        return
+      if runner.live_list(result["data"]) == nil then
+        runner.live_miss(pending, LIVE_STRICT, "Live list returned no list: " .. runner.live_describe(result, err))
       end
-      local status = helpers.to_int(result["status"])
-      if status < 200 or status >= 300 then
-        pending("expected 2xx status, got " .. tostring(status))
-        return
-      end
+      assert.is_table(runner.live_list(result["data"]))
     else
       assert.is_nil(err)
       assert.is_true(result["ok"])
@@ -250,14 +269,21 @@ ${listSkipBlock}    local client = setup.client
 `)
     }
 
-    if (hasLoad && loadPoint) {
-      const loadSkipBlock = (loadParams.length > 0 && !loadAllHaveExamples)
-        ? `    if setup.live then
-      pending("live direct-load needs real ID — set *_ENTID env var with real IDs to run")
-      return
-    end
-`
-        : ''
+    if (hasLoad && pointIsGraphql(loadPoint)) {
+      Content(`  it("should direct-load-${entity.name}", function()
+    pending("${graphqlDirectSkip('load', entity.name)}")
+  end)
+
+`)
+    }
+    else if (hasLoad && loadPoint) {
+      const discovery = liveDirectDiscovery(entity, loadParams, listPoint)
+      const discover = null != discovery
+      const idParam = discovery?.param
+      const idField = discovery?.field
+      const loadLiveIdKeys: string[] = loadAllHaveExamples ? [] :
+        discover ? listParams.map(liveKey).concat(loadParams.filter((p: any) => idParam !== p.n).map(liveKey)) :
+          loadParams.map(liveKey)
       Content(`  it("should direct-load-${entity.name}", function()
     local setup = ${entity.name}_direct_setup({ id = "direct01" })
     local _should_skip, _reason = runner.is_control_skipped("direct", "direct-load-${entity.name}", setup.live and "live" or "unit")
@@ -265,82 +291,78 @@ ${listSkipBlock}    local client = setup.client
       pending(_reason or "skipped via sdk-test-control.json")
       return
     end
-${loadSkipBlock}    local client = setup.client
+${getOnlyKeysBlock(model, entity, 'direct-load-' + entity.name, [...new Set(loadLiveIdKeys)])}${liveKeysBlock([...new Set(loadLiveIdKeys)], entidEnvVar)}    if setup.live then
+      runner.live_pace()
+    end
+    local client = setup.client
 
-`)
-
-      const needsQuery = loadParams.length > 0 || loadLiveQueryLines !== ''
-      if (needsQuery) {
-        Content(`    local params = {}
+    local params = {}
     local query = {}
+    if setup.live then
+${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
+      if (loadAllHaveExamples) {
+        Content(loadExampleLines + '\n')
+      }
+      else if (discover) {
+        // The list sends the query its route requires, as direct-list does.
+        const listQuery = liveQueryExamples(listPoint)
+          .map(([name, ex]) => `[${formatLuaValue(name)}] = ${formatLuaValue(ex)}`).join(', ')
+        Content(`      local list_result, list_err = client:direct({
+        path = "${listPath}",
+        method = "GET",
+        params = {${listParams.map((p: any) => `["${p.n}"] = setup.idmap["${liveKey(p)}"]`).join(', ')}},${'' === listQuery ? '' : `
+        query = {${listQuery}},`}
+      })
+      if not live_ok(list_result, list_err) then
+        runner.live_miss(pending, LIVE_STRICT, "Live list discovery failed: " .. runner.live_describe(list_result, list_err))
+      end
+      local records = runner.live_list(list_result["data"])
+      if records == nil then
+        runner.live_miss(pending, LIVE_STRICT, "Live list discovery returned no list: " .. runner.live_describe(list_result, list_err))
+      end
+      if records[1] == nil then
+        runner.live_empty(pending, "The account has no ${entity.name} record to load")
+      end
+      local first = type(records[1]) == "table" and records[1] or {}
+      local found = first["${idField}"]
+      if found == nil then
+        runner.live_miss(pending, LIVE_STRICT, "Live load blocked: discovery returned no usable identity")
+      end
+      params["${idParam}"] = found
 `)
-        if (loadAllHaveExamples) {
-          Content(`    if setup.live then
-`)
-          if (loadLiveQueryLines) Content(loadLiveQueryLines + '\n')
-          Content(loadExampleLines + '\n')
-          Content(`    else
-`)
-          for (let i = 0; i < loadParams.length; i++) {
-            Content(`      params["${loadParams[i].n}"] = "direct0${i + 1}"
-`)
-          }
-          Content(`    end
-`)
-        } else if (loadParams.length > 0) {
-          if (loadLiveQueryLines) {
-            Content(`    if setup.live then
-${loadLiveQueryLines}
-    end
-`)
-          }
-          Content(`    if not setup.live then
-`)
-          for (let i = 0; i < loadParams.length; i++) {
-            Content(`      params["${loadParams[i].n}"] = "direct0${i + 1}"
-`)
-          }
-          Content(`    end
-`)
-        } else if (loadLiveQueryLines) {
-          Content(`    if setup.live then
-${loadLiveQueryLines}
-    end
+        for (const p of loadParams.filter((p: any) => idParam !== p.n)) {
+          Content(`      params["${p.n}"] = setup.idmap["${liveKey(p)}"]
 `)
         }
       }
+      else {
+        for (const p of loadParams) {
+          Content(`      params["${p.n}"] = setup.idmap["${liveKey(p)}"]
+`)
+        }
+      }
+      Content(`    else
+`)
+      for (let i = 0; i < loadParams.length; i++) {
+        Content(`      params["${loadParams[i].n}"] = "direct0${i + 1}"
+`)
+      }
+      Content(`    end
 
-      Content(`
     local result, err = client:direct({
       path = "${loadPath}",
       method = "GET",
-`)
-      if (needsQuery) {
-        Content(`      params = params,
+      params = params,
       query = query,
-`)
-      } else {
-        Content(`      params = {},
-`)
-      }
-      Content(`    })
+    })
     if setup.live then
-      -- Live mode is lenient: synthetic IDs frequently 4xx. Skip rather
-      -- than fail when the load endpoint isn't reachable with the IDs we
-      -- can construct from setup.idmap.
-      if err ~= nil then
-        pending("load call failed (likely synthetic IDs against live API): " .. tostring(err))
-        return
+      if not live_ok(result, err) then
+        runner.live_miss(pending, LIVE_STRICT, "Live load failed: " .. runner.live_describe(result, err))
       end
-      if not result["ok"] then
-        pending("load call not ok (likely synthetic IDs against live API)")
-        return
+      if result["data"] == nil then
+        runner.live_miss(pending, LIVE_STRICT, "Live load returned no data: " .. runner.live_describe(result, err))
       end
-      local status = helpers.to_int(result["status"])
-      if status < 200 or status >= 300 then
-        pending("expected 2xx status, got " .. tostring(status))
-        return
-      end
+      assert.is_not_nil(result["data"])
     else
       assert.is_nil(err)
       assert.is_true(result["ok"])
@@ -366,10 +388,10 @@ function ${entity.name}_direct_setup(mockres)
 
   local env = runner.env_override({
     ["${entidEnvVar}"] = {},
-    ["${PROJECTNAME}_TEST_LIVE"] = "FALSE",${apikeyEnvEntry}${serverEnvEntry}
+    ["${ENVVAR.live}"] = "FALSE",${apikeyEnvEntry}${serverEnvEntry}
   })
 
-  local live = env["${PROJECTNAME}_TEST_LIVE"] == "TRUE"
+  local live = env["${ENVVAR.live}"] == "TRUE"
 
   if live then
     local merged_opts = {${apikeyLiveField}${serverLiveField}
@@ -382,11 +404,21 @@ function ${entity.name}_direct_setup(mockres)
       end
     end
     local client = sdk.new(merged_opts)
-    return {
+    local idmap = env["${entidEnvVar}"]
+${0 === exampleIds.length ? '' : `    if type(idmap) ~= "table" then
+      idmap = {}
+    end
+    -- A path parameter's example stands in for an id *_ENTID does not give.
+    for _k, _v in pairs({${exampleIds.map(([key, ex]) => `["${key}"] = ${formatLuaValue(ex)}`).join(', ')}}) do
+      if idmap[_k] == nil then
+        idmap[_k] = _v
+      end
+    end
+`}    return {
       client = client,
       calls = calls,
       live = true,
-      idmap = {},
+      idmap = type(idmap) == "table" and idmap or {},
     }
   end
 

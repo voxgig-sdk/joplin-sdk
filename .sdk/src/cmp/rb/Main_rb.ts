@@ -4,9 +4,12 @@ import * as Path from 'node:path'
 import {
   cmp, each, names, cmap,
   List, File, Content, Copy, Folder, Fragment, Line, FeatureHook,
+  inactiveFeatureExcludes,
   pluginExcludes,
   targetFeatures,
-  TEST_CONTROL_EXCLUDE
+  TEST_CONTROL_EXCLUDE,
+  TargetLicense,
+  LICENSE_EXCLUDE,
 } from '@voxgig/sdkgen'
 
 
@@ -44,16 +47,15 @@ const Main = cmp(async function Main(props: any) {
   Package({ target })
 
   Gitignore({})
+  TargetLicense({ target })
 
   // Copy tm/rb files with replacements
   Copy({
     from: 'tm/' + target.name,
-    // pluginExcludes: the generate-time plugin trim (an INACTIVE plugin
-    // group's declared files stay out of the tree - the model's `path`
-    // entries are target-root-relative, which is this Copy's root). The
-    // FEATURE-level trim for rb stays an add-time concern (vendor-tag
-    // rollout, Decision 5).
-    exclude: [/src\//, TEST_CONTROL_EXCLUDE, ...pluginExcludes(model)],
+    // The generate-time trim: a declared feature that is off, and an inactive
+    // plugin group, whose `path` entries are relative to this Copy's root.
+    exclude: [LICENSE_EXCLUDE, /src\//, TEST_CONTROL_EXCLUDE,
+      ...inactiveFeatureExcludes(props.ctx$, target), ...pluginExcludes(model)],
     replace: {
       ...props.ctx$.stdrep,
     }
@@ -66,14 +68,6 @@ const Main = cmp(async function Main(props: any) {
         from: Path.normalize(__dirname + '/../../../src/cmp/rb/fragment/Main.fragment.rb'),
         replace: {
           ...props.ctx$.stdrep,
-
-          '#BuildFeatures': ({ indent }: any) => {
-            each(feature, (feat: any) => {
-              const fname = feat.name.charAt(0).toUpperCase() + feat.name.slice(1)
-              Content({ indent }, `  # feature: ${feat.name}
-`)
-            })
-          },
 
           '#Feature-Hook': ({ name, indent }: any) => Content({ indent }, `
 utility.feature_hook.call(@_rootctx, "${name}")

@@ -2,6 +2,7 @@
 
 local vs = require("utility.struct.struct")
 local schema = require("schema")
+local cleanmod = require("utility.clean")
 
 -- See the call site in make_options for why this exists.
 local function densify_lists(v, seen)
@@ -48,6 +49,46 @@ local function densify_lists(v, seen)
   return v
 end
 
+local function plain(settings, name)
+  if type(settings) ~= "table" then
+    return settings
+  end
+  local out = {}
+  for k, v in pairs(settings) do
+    if k ~= "entity" and not (name == "rbac" and k == "rules") then
+      out[k] = v
+    end
+  end
+  return out
+end
+
+-- The options to scan for secrets. The feature map is keyed by feature
+-- names, not field names, so it is scanned as a list: `secrets` must not
+-- make every setting of that feature a secret. Entity blocks hold entity
+-- settings and seeded records, never a credential, so none is scanned, and
+-- nor are rbac's rules, keyed by entity and operation names. The raw scan
+-- still sees the feature list form, whose entries each carry `name`.
+local function secret_scan(opts, omit)
+  local out = {}
+  for k, v in pairs(opts) do
+    if not omit[k] and k ~= "entity" then
+      if k == "feature" and type(v) == "table" then
+        local list = {}
+        for fname, fopts in pairs(v) do
+          local name = type(fname) == "string" and fname or
+            (type(fopts) == "table" and fopts.name or nil)
+          list[#list + 1] = plain(fopts, name)
+        end
+        v = list
+      elseif k == "test" then
+        v = plain(v, nil)
+      end
+      out[k] = v
+    end
+  end
+  return out
+end
+
 local function copy_data(v)
   if type(v) ~= 'table' then
     return v
@@ -81,6 +122,37 @@ local function validated_entity_defaults(cfgentity, spec)
   end
   return entity_defaults
 end
+
+-- The model's options for a feature sit beneath the caller's, key by key: a
+-- key the caller sets replaces the default whole, so a list is never merged.
+local function feature_defaults(cfgfeature, feature)
+  if feature ~= nil and type(feature) ~= "table" then
+    return nil
+  end
+  local out = {}
+  for k, v in pairs(feature or {}) do
+    out[k] = v
+  end
+  local changed = false
+  for name, fdef in pairs(type(cfgfeature) == "table" and cfgfeature or {}) do
+    local dflt = type(fdef) == "table" and fdef["options"] or nil
+    local given = out[name]
+    if type(dflt) == "table" and (given ~= nil or dflt["active"] == true)
+      and (given == nil or type(given) == "table") then
+      local merged = vs.clone(dflt)
+      for k, v in pairs(given or {}) do
+        merged[k] = v
+      end
+      out[name] = merged
+      changed = true
+    end
+  end
+  if not changed then
+    return nil
+  end
+  return out
+end
+
 
 local function make_options_util(ctx)
   local options = ctx.options or {}
@@ -121,6 +193,32 @@ local function make_options_util(ctx)
     opts = {}
   end
 
+  local config = ctx.config or {}
+  local cfgopts = {}
+  local co = config["options"]
+  if type(co) == "table" then
+    cfgopts = co
+  end
+
+  -- The secret registry exists BEFORE validation, fed from the raw input, so
+  -- the constructor's own rejection of a mistyped credential is clean too.
+  local specclean = type(schema.OPTSPEC) == "table" and schema.OPTSPEC.clean or nil
+  local cfgclean = type(cfgopts.clean) == "table" and cfgopts.clean or {}
+  local rawclean = type(opts.clean) == "table" and opts.clean or {}
+  local cleancfg = cleanmod.make_clean_config(vs.merge({
+    {},
+    type(specclean) == "table" and vs.clone(specclean) or {},
+    vs.clone(cfgclean),
+    vs.clone(rawclean),
+  }))
+  local cleanctx = { cleancfg = cleancfg }
+  cleanmod.clean_add_sensitive(cleanctx, secret_scan(opts, { clean = true, extend = true }))
+  for _, block in ipairs({ cfgclean, rawclean }) do
+    for _, raw in ipairs(cleanmod.splitvalues(block.values)) do
+      cleanmod.clean_add(cleanctx, raw)
+    end
+  end
+
   -- Feature add-order. options.feature may be given as an ordered LIST of
   -- { name = ..., active = ..., ... } entries (the list position IS the order
   -- in which features are added), or as a { name = {opts} } map. Normalize a
@@ -146,11 +244,9 @@ local function make_options_util(ctx)
     opts.feature = fmap
   end
 
-  local config = ctx.config or {}
-  local cfgopts = {}
-  local co = config["options"]
-  if type(co) == "table" then
-    cfgopts = co
+  local fdefaults = feature_defaults(config["feature"], opts.feature)
+  if fdefaults ~= nil then
+    opts.feature = fdefaults
   end
 
   -- THE OPTION SPEC IS GENERATED, NOT WRITTEN HERE.
@@ -215,7 +311,10 @@ local function make_options_util(ctx)
   -- feature reading it refuses it by its own rule, with its own message.
   merged = densify_lists(merged)
 
-  local validated = vs.validate(merged, optspec)
+  local vok, validated = pcall(vs.validate, merged, optspec)
+  if not vok then
+    error(cleanmod.clean(cleanctx, validated), 0)
+  end
   if type(validated) ~= "table" then
     validated = {}
   end
@@ -282,31 +381,19 @@ local function make_options_util(ctx)
     opts["extend"] = extend
   end
 
-  -- Derived clean config.
-  local clean_keys = "key,token,id"
-  local ck = vs.getpath(opts, "clean.keys")
-  if type(ck) == "string" then
-    clean_keys = ck
-  end
-
-  local parts = {}
-  for part in string.gmatch(clean_keys, "[^,]+") do
-    local trimmed = part:match("^%s*(.-)%s*$")
-    if trimmed ~= "" then
-      table.insert(parts, vs.escre(trimmed))
-    end
-  end
-  local keyre = table.concat(parts, "|")
-
-  -- Resolve the feature add-order: an explicit list order (above) wins;
-  -- otherwise order the map test-first, then the remaining names sorted, so
-  -- the outcome is deterministic and `test` is always the base transport.
-  if #featureorder == 0 then
+  -- Resolve the feature add-order: an explicit list order (above) wins, and
+  -- the names it leaves out follow it test-first, then sorted, so the outcome
+  -- is deterministic and `test` is the base transport of a map.
+  do
     local fmap = opts.feature
+    local given = {}
+    for _, n in ipairs(featureorder) do
+      given[n] = true
+    end
     local names = {}
     if type(fmap) == "table" then
       for k, _ in pairs(fmap) do
-        if type(k) == "string" then
+        if type(k) == "string" and not given[k] then
           table.insert(names, k)
         end
       end
@@ -318,48 +405,52 @@ local function make_options_util(ctx)
         has_test = true
       end
     end
+    local rest = names
     if has_test then
-      featureorder = { "test" }
+      rest = { "test" }
       for _, n in ipairs(names) do
         if n ~= "test" then
-          table.insert(featureorder, n)
+          table.insert(rest, n)
         end
       end
-    else
-      featureorder = names
     end
     -- Station special case, mirroring test's: its transport wrap must
-    -- sit immediately outside the base transport (inside retry/cache/
-    -- netsim), so map-form activation hoists it to just after test -
-    -- or first, when no test entry exists. Without this the sorted
-    -- default would init station last and wrap OUTSIDE the recording
-    -- features, turning its wire-truth events into fiction.
+    -- sit immediately outside the base transport (inside every other
+    -- transport wrap), so map-form activation hoists it to just after
+    -- test - or first, when no test entry exists. Without this the
+    -- sorted default would init station last and wrap OUTSIDE the
+    -- recording features, turning its wire-truth events into fiction.
     local si = nil
-    for i, n in ipairs(featureorder) do
+    for i, n in ipairs(rest) do
       if n == "station" then
         si = i
         break
       end
     end
     if si ~= nil then
-      table.remove(featureorder, si)
+      table.remove(rest, si)
       local ti = 0
-      for i, n in ipairs(featureorder) do
+      for i, n in ipairs(rest) do
         if n == "test" then
           ti = i
           break
         end
       end
-      table.insert(featureorder, ti + 1, "station")
+      table.insert(rest, ti + 1, "station")
+    end
+    for _, n in ipairs(rest) do
+      table.insert(featureorder, n)
     end
   end
 
-  local derived = { clean = {} }
-  if keyre ~= "" then
-    derived.clean = { keyre = keyre }
-  end
-  derived.featureorder = featureorder
-  opts["__derived__"] = derived
+  -- Again over the merged result: the config's own defaults can carry one.
+  cleanmod.clean_add_sensitive(cleanctx,
+    secret_scan(opts, { clean = true, extend = true, __derived__ = true }))
+
+  opts["__derived__"] = { featureorder = featureorder }
+
+  -- Beside the options, not in them: options_map hands them to callers.
+  ctx.cleancfg = cleancfg
 
   return opts
 end

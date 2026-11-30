@@ -9,7 +9,7 @@ import { createLiveTransport } from '../../live-runner'
 import { runLiveEntity } from '../../live-entity'
 
 
-import { ProjectNameSDK, BaseFeature, stdutil } from '../../..'
+import { ProjectNameSDK, BaseFeature, config, stdutil } from '../../..'
 
 import {
   envOverride,
@@ -25,7 +25,7 @@ import {
 } from '../../utility'
 
 
-loadEnvLocal(__dirname + '/../../../.env.local')
+loadEnvLocal(__dirname + '/../../../SDKREL/.env.local')
 
 
 describe('EntityNameEntity', async () => {
@@ -39,6 +39,8 @@ describe('EntityNameEntity', async () => {
     const ent = testsdk.EntityName()
     assert(null != ent)
   })
+
+  // <[SLOT:failure]>
 
 
   test('basic', async (t) => {

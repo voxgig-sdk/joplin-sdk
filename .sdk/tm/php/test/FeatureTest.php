@@ -13,10 +13,9 @@ declare(strict_types=1);
 // with no live server and no API-specific fixtures. Mirrors
 // tm/ts/test/feature.test.ts + tm/ts/test/feature/harness.ts.
 //
-// Note: the generated PHP pipeline dispatches PrePoint..PreDone; the
-// PreUnexpected hook is dispatched here by the harness failure path (the
-// real pipeline raises via make_error before a PreUnexpected dispatch
-// point), which keeps the features' emit-once semantics covered.
+// Note: the harness failure path dispatches PreUnexpected, as make_error
+// and an operation's catch path do in the real pipeline, which keeps the
+// features' emit-once semantics covered.
 
 require_once __DIR__ . '/../projectname_sdk.php';
 
@@ -232,7 +231,7 @@ class FtHarness
         if ($op === 'create') {
             return 'POST';
         }
-        if ($op === 'update') {
+        if ($op === 'update' || $op === 'patch') {
             return 'PATCH';
         }
         if ($op === 'remove') {
@@ -714,6 +713,29 @@ class FeatureTest extends TestCase
         $this->assertSame(2, $h->client->_cache['bypass']);
     }
 
+    public function test_cache_a_body_that_declares_another_type_than_json_passes_by_unread(): void
+    {
+        $this->needs('cache');
+        $sent = [];
+        $rec = new FtRecorder(function (int $n) use (&$sent) {
+            $res = FtHarness::response(200, null, ['content-type' => 'audio/wav']);
+            $res['body'] = 'RIFF' . $n;
+            $sent[] = $res;
+            return $res;
+        });
+        $h = new FtHarness([
+            ['name' => 'cache'],
+        ], $rec->server());
+        $a = $h->op(['op' => 'load', 'path' => '/w/1/audio'])['ctx']->response;
+        $b = $h->op(['op' => 'load', 'path' => '/w/1/audio'])['ctx']->response;
+        $this->assertCount(2, $rec->calls, 'the body was stored');
+        $this->assertSame($sent[0]['json'], $a->json_func, 'the cache handed on a copy it had read');
+        $this->assertSame('RIFF1', $a->body);
+        $this->assertSame($sent[1]['json'], $b->json_func);
+        $this->assertSame('RIFF2', $b->body);
+        $this->assertSame(2, $h->client->_cache['bypass']);
+    }
+
     public function test_cache_refetches_after_the_ttl(): void
     {
         $this->needs('cache');
@@ -739,6 +761,74 @@ class FeatureTest extends TestCase
         $h->op(['op' => 'load', 'path' => '/b']); // evicts /a
         $h->op(['op' => 'load', 'path' => '/a']); // miss again
         $this->assertCount(3, $rec->calls);
+    }
+
+    public function test_cache_keys_on_the_request_headers(): void
+    {
+        $this->needs('cache');
+        $rec = new FtRecorder();
+        $h = new FtHarness([
+            ['name' => 'cache', 'options' => ['ttl' => 10000]],
+        ], $rec->server());
+        $h->op(['op' => 'load', 'path' => '/w/1', 'headers' => ['x-tenant' => 'tenant-a']]);
+        $h->op(['op' => 'load', 'path' => '/w/1', 'headers' => ['X-Tenant' => 'tenant-b']]);
+        $this->assertCount(2, $rec->calls);
+        $h->op(['op' => 'load', 'path' => '/w/1', 'headers' => ['x-tenant' => 'tenant-b']]);
+        $this->assertCount(2, $rec->calls);
+    }
+
+    public function test_cache_a_write_drops_its_collection(): void
+    {
+        $this->needs('cache');
+        $rec = new FtRecorder();
+        $h = new FtHarness([
+            ['name' => 'cache', 'options' => ['ttl' => 10000]],
+        ], $rec->server());
+        $paths = ['/w/1', '/w', '/w/1/part', '/other/1', '/w/2'];
+        foreach ($paths as $p) {
+            $h->op(['op' => 'load', 'path' => $p]);
+        }
+        $h->op(['op' => 'update', 'method' => 'PUT', 'path' => '/w/1']);
+        foreach ($paths as $p) {
+            $h->op(['op' => 'load', 'path' => $p]);
+        }
+        $this->assertCount(9, $rec->calls);
+        $this->assertSame(2, $h->client->_cache['hit']);
+    }
+
+    public function test_cache_control_prevents_storing(): void
+    {
+        $this->needs('cache');
+        foreach (['no-store', 'private', 'No-Cache', 'max-age=60, private'] as $control) {
+            $rec = new FtRecorder(function (int $_n) use ($control) {
+                return FtHarness::response(200, ['ok' => true], ['Cache-Control' => $control]);
+            });
+            $h = new FtHarness([
+                ['name' => 'cache', 'options' => ['ttl' => 10000]],
+            ], $rec->server());
+            $h->op(['op' => 'load', 'path' => '/w']);
+            $h->op(['op' => 'load', 'path' => '/w']);
+            $this->assertCount(2, $rec->calls, $control);
+        }
+    }
+
+    public function test_cache_max_age_caps_the_ttl(): void
+    {
+        $this->needs('cache');
+        $clock = new FtClock();
+        $rec = new FtRecorder(function (int $_n) {
+            return FtHarness::response(200, ['ok' => true], ['cache-control' => 'max-age=1']);
+        });
+        $h = new FtHarness([
+            ['name' => 'cache', 'options' => ['ttl' => 10000, 'now' => $clock->now()]],
+        ], $rec->server());
+        $h->op(['op' => 'load', 'path' => '/w']);
+        $clock->advance(500);
+        $h->op(['op' => 'load', 'path' => '/w']);
+        $this->assertCount(1, $rec->calls);
+        $clock->advance(600);
+        $h->op(['op' => 'load', 'path' => '/w']);
+        $this->assertCount(2, $rec->calls);
     }
 
 
@@ -905,7 +995,9 @@ class FeatureTest extends TestCase
         $this->assertCount(1, $spans);
         $sent = $rec->calls[0]['fetchdef']['headers'];
         $this->assertSame($h->client->_telemetry['spans'][0]['traceId'], $sent['X-Trace-Id']);
-        $this->assertMatchesRegularExpression('/^00-.+-.+-01$/', $sent['traceparent']);
+        // preg_match rather than assertMatchesRegularExpression, which
+        // PHPUnit 8 does not have.
+        $this->assertSame(1, preg_match('/^00-.+-.+-01$/', $sent['traceparent']), $sent['traceparent']);
     }
 
     public function test_telemetry_records_a_failed_span_on_error(): void
@@ -950,7 +1042,7 @@ class FeatureTest extends TestCase
         $h->op(['op' => 'list']);
         $this->assertCount(1, $h->client->_debug['entries']); // ring buffer capped at max
         $this->assertCount(2, $seen);
-        $this->assertSame('<redacted>', $seen[0]['headers']['authorization']);
+        $this->assertSame('[redacted]', $seen[0]['headers']['authorization']);
     }
 
     public function test_debug_captures_failures(): void
@@ -975,7 +1067,7 @@ class FeatureTest extends TestCase
         ]);
         $h->op(['op' => 'load', 'headers' => ['x-secret' => 'hide', 'x-ok' => 'show']]);
         $e = $h->client->_debug['entries'][0];
-        $this->assertSame('<redacted>', $e['headers']['x-secret']);
+        $this->assertSame('[redacted]', $e['headers']['x-secret']);
         $this->assertSame('show', $e['headers']['x-ok']);
     }
 
@@ -1014,6 +1106,28 @@ class FeatureTest extends TestCase
         $rec = $h->client->_audit['records'][0];
         $this->assertSame('anonymous', $rec['actor']);
         $this->assertEquals(42, $rec['ts']);
+    }
+
+
+    // --- one call, one id -----------------------------------------------------
+
+    public function test_telemetry_debug_and_audit_carry_one_calls_context_id(): void
+    {
+        $this->needs('telemetry', 'debug', 'audit');
+        $h = new FtHarness([
+            ['name' => 'telemetry'], ['name' => 'debug'], ['name' => 'audit'],
+        ]);
+        $h->op(['op' => 'load']);
+        $h->op(['op' => 'list']);
+        $calls = array_column($h->client->_audit['records'], 'correlationId');
+        $this->assertCount(2, $calls);
+        foreach ($calls as $id) {
+            $this->assertIsString($id);
+            $this->assertNotSame('', $id);
+        }
+        $this->assertNotSame($calls[0], $calls[1]);
+        $this->assertSame($calls, array_column($h->client->_telemetry['spans'], 'correlationId'));
+        $this->assertSame($calls, array_column($h->client->_debug['entries'], 'correlationId'));
     }
 
 

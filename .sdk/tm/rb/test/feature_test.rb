@@ -21,7 +21,7 @@ module JoplinFeatureHarness
 
   def self.default_method(opname)
     return "POST" if opname == "create"
-    return "PATCH" if opname == "update"
+    return "PATCH" if opname == "update" || opname == "patch"
     return "DELETE" if opname == "remove"
     "GET"
   end
@@ -99,7 +99,7 @@ module JoplinFeatureHarness
     end
 
     def options_map
-      out = VoxgigStruct.clone(@options)
+      out = JoplinStruct.clone(@options)
       out.is_a?(Hash) ? out : {}
     end
   end
@@ -234,7 +234,7 @@ module JoplinFeatureHarness
       q = spec.query || {}
       keys = q.keys.select { |k| !q[k].nil? }.sort
       qs = keys.map { |k|
-        "#{VoxgigStruct.escurl(k.to_s)}=#{VoxgigStruct.escurl(q[k].to_s)}"
+        "#{JoplinStruct.escurl(k.to_s)}=#{JoplinStruct.escurl(q[k].to_s)}"
       }.join("&")
       "#{spec.base}#{spec.path}#{qs.empty? ? '' : '?' + qs}"
     end
@@ -412,7 +412,7 @@ class FeatureTest < Minitest::Test
     skip_unless_feature("retry")
     clock = H::Clock.new
     server, calls = H.recording_server { |n, _fd|
-      n < 3 ? [nil, JoplinError.new("boom", "boom")] : [H.make_response(200, { "ok" => true }), nil]
+      n < 3 ? [nil, JoplinError.new("boom", code: "boom")] : [H.make_response(200, { "ok" => true }), nil]
     }
     h = harness([fspec("retry",
       "retries" => 2, "minDelay" => 1, "jitter" => false, "sleep" => clock.sleeper)],
@@ -425,7 +425,7 @@ class FeatureTest < Minitest::Test
   def test_retry_exhausted_transport_error_surfaces
     skip_unless_feature("retry")
     clock = H::Clock.new
-    server, calls = H.recording_server { |_n, _fd| [nil, JoplinError.new("boom", "boom")] }
+    server, calls = H.recording_server { |_n, _fd| [nil, JoplinError.new("boom", code: "boom")] }
     h = harness([fspec("retry",
       "retries" => 2, "minDelay" => 1, "jitter" => false, "sleep" => clock.sleeper)],
       server: server)
@@ -569,6 +569,26 @@ class FeatureTest < Minitest::Test
     assert_equal 2, h.track(:@_cache)["bypass"]
   end
 
+  def test_cache_a_body_that_declares_another_type_than_json_passes_by_unread
+    skip_unless_feature("cache")
+    sent = []
+    server, calls = H.recording_server do |n, _fd|
+      res = H.make_response(200, nil, { "content-type" => "audio/wav" })
+      res["body"] = +"RIFF#{n}"
+      sent << res
+      [res, nil]
+    end
+    h = harness([fspec("cache")], server: server)
+    a = h.op(path: "/w/1/audio")["ctx"].response
+    b = h.op(path: "/w/1/audio")["ctx"].response
+    assert_equal 2, calls.length, "the body was stored"
+    assert_same sent[0]["body"], a.body, "the cache handed on a copy it had read"
+    assert_same sent[0]["json"], a.json_func
+    assert_same sent[1]["body"], b.body
+    assert_same sent[1]["json"], b.json_func
+    assert_equal 2, h.track(:@_cache)["bypass"]
+  end
+
   def test_cache_refetches_after_the_ttl
     skip_unless_feature("cache")
     clock = H::Clock.new
@@ -588,6 +608,58 @@ class FeatureTest < Minitest::Test
     h.op(path: "/b") # evicts /a
     h.op(path: "/a") # miss again
     assert_equal 3, calls.length
+  end
+
+  def test_cache_keys_on_the_request_headers
+    skip_unless_feature("cache")
+    server, calls = H.recording_server
+    h = harness([fspec("cache", "ttl" => 10000)], server: server)
+    h.op(path: "/w/1", headers: { "x-tenant" => "tenant-a" })
+    h.op(path: "/w/1", headers: { "X-Tenant" => "tenant-b" })
+    assert_equal 2, calls.length
+    h.op(path: "/w/1", headers: { "x-tenant" => "tenant-b" })
+    assert_equal 2, calls.length
+  end
+
+  def test_cache_a_write_drops_its_collection
+    skip_unless_feature("cache")
+    server, calls = H.recording_server
+    h = harness([fspec("cache", "ttl" => 10000)], server: server)
+    paths = ["/w/1", "/w", "/w/1/part", "/other/1", "/w/2"]
+    paths.each { |p| h.op(path: p) }
+    h.op(opname: "update", method: "PUT", path: "/w/1")
+    paths.each { |p| h.op(path: p) }
+    assert_equal 9, calls.length
+    assert_equal 2, h.track(:@_cache)["hit"]
+  end
+
+  def test_cache_control_prevents_storing
+    skip_unless_feature("cache")
+    ["no-store", "private", "No-Cache", "max-age=60, private"].each do |control|
+      server, calls = H.recording_server do |_n, _fd|
+        [H.make_response(200, { "ok" => true }, { "Cache-Control" => control }), nil]
+      end
+      h = harness([fspec("cache", "ttl" => 10000)], server: server)
+      h.op(path: "/w")
+      h.op(path: "/w")
+      assert_equal 2, calls.length, control
+    end
+  end
+
+  def test_cache_max_age_caps_the_ttl
+    skip_unless_feature("cache")
+    clock = H::Clock.new
+    server, calls = H.recording_server do |_n, _fd|
+      [H.make_response(200, { "ok" => true }, { "cache-control" => "max-age=1" }), nil]
+    end
+    h = harness([fspec("cache", "ttl" => 10000, "now" => clock.now)], server: server)
+    h.op(path: "/w")
+    clock.advance(500)
+    h.op(path: "/w")
+    assert_equal 1, calls.length
+    clock.advance(600)
+    h.op(path: "/w")
+    assert_equal 2, calls.length
   end
 
   def test_cache_inactive_does_not_wrap
@@ -757,13 +829,15 @@ class FeatureTest < Minitest::Test
   def test_debug_captures_a_redacted_trace_and_honours_on_entry_and_max
     skip_unless_feature("debug")
     seen = []
-    h = harness([fspec("debug", "max" => 1, "on_entry" => ->(e) { seen << e })])
+    h = harness([fspec("debug", "max" => 1, "onEntry" => ->(e) { seen << e })])
     h.op(headers: { "authorization" => "Bearer secret" })
     h.op(opname: "list")
     entries = h.track(:@_debug)["entries"]
     assert_equal 1, entries.length # ring buffer capped at max
     assert_equal 2, seen.length
-    assert_equal "<redacted>", seen[0]["headers"]["authorization"]
+    # Masked by the SDK's own clean rule (authorization is a clean.keys
+    # name), which the feature's redact list now sits on top of.
+    assert_equal "[redacted]", seen[0]["headers"]["authorization"]
   end
 
   def test_debug_captures_failures
@@ -784,7 +858,7 @@ class FeatureTest < Minitest::Test
     h = harness([fspec("debug", "now" => -> { 7 }, "redact" => ["x-secret"])])
     h.op(headers: { "x-secret" => "hide", "x-ok" => "show" })
     entry = h.track(:@_debug)["entries"][0]
-    assert_equal "<redacted>", entry["headers"]["x-secret"]
+    assert_equal "[redacted]", entry["headers"]["x-secret"]
     assert_equal "show", entry["headers"]["x-ok"]
   end
 
@@ -828,6 +902,47 @@ class FeatureTest < Minitest::Test
     recs = h.track(:@_audit)["records"]
     assert_equal 2, recs.length
     assert_equal [2, 3], recs.map { |r| r["seq"] }
+  end
+
+
+  # === per-call state ===
+
+  def test_no_feature_keeps_a_context_past_its_call
+    skip_unless_feature("netsim")
+    names = %w[audit debug telemetry metrics cost].select { |n| H.has_feature?(n) }
+    skip "no feature here keeps per-call state" if names.empty?
+    h = harness([fspec("netsim", "failEvery" => 2, "failStatus" => 500)] +
+      names.map { |n| fspec(n) })
+    20.times { |i| h.op(path: "/w/#{i}") }
+    names.each do |n|
+      f = h.feature(n)
+      f.instance_variables.each do |iv|
+        table = f.instance_variable_get(iv)
+        next unless table.is_a?(Hash)
+        held = table.keys.count { |k| k.is_a?(JoplinContext) }
+        assert_equal 0, held, "#{n} #{iv} still holds #{held} context(s) after 20 calls"
+      end
+    end
+    assert_equal 20, h.track(:@_audit)["records"].length if names.include?("audit")
+  end
+
+
+  # === one call, one id ===
+
+  def test_telemetry_debug_and_audit_carry_one_calls_context_id
+    skip_unless_feature("telemetry")
+    skip_unless_feature("debug")
+    skip_unless_feature("audit")
+    h = harness([fspec("telemetry"), fspec("debug"), fspec("audit")])
+    h.op
+    h.op(opname: "list")
+    ids = ->(recs) { recs.map { |r| r["correlationId"] } }
+    calls = ids.call(h.track(:@_audit)["records"])
+    assert_equal 2, calls.length
+    assert calls.all? { |id| id.is_a?(String) && !id.empty? }, calls.inspect
+    refute_equal calls[0], calls[1]
+    assert_equal calls, ids.call(h.track(:@_telemetry)["spans"])
+    assert_equal calls, ids.call(h.track(:@_debug)["entries"])
   end
 
 

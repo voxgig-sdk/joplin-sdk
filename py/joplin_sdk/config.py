@@ -59,7 +59,7 @@ def make_config():
           "now": "`$FUNCTION`",
           "onEntry": "`$FUNCTION`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "none",
       },
             "idempotency": {
@@ -81,7 +81,7 @@ def make_config():
         "optspec": {
           "keygen": "`$FUNCTION`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "none",
       },
             "metrics": {
@@ -90,8 +90,9 @@ def make_config():
         },
         "optspec": {
           "now": "`$FUNCTION`",
+          "sink": "`$FUNCTION`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "none",
       },
             "paging": {
@@ -101,6 +102,7 @@ def make_config():
           "cursorParam": "cursor",
           "firstVar": "first",
           "limitParam": "limit",
+          "next": "auto",
           "pageParam": "page",
           "startPage": 1,
         },
@@ -108,20 +110,20 @@ def make_config():
           "limit": "`$NUMBER`",
           "ops": "`$LIST`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "none",
       },
             "ratelimit": {
         "options": {
           "active": False,
-          "burst": 5,
           "rate": 5,
         },
         "optspec": {
+          "burst": "`$NUMBER`",
           "now": "`$FUNCTION`",
           "sleep": "`$FUNCTION`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "wrap",
       },
             "retry": {
@@ -145,7 +147,26 @@ def make_config():
           "jitter": "`$BOOLEAN`",
           "sleep": "`$FUNCTION`",
         },
-        "strict": False,
+        "strict": True,
+        "transport": "wrap",
+      },
+            "station": {
+        "options": {
+          "active": False,
+          "capture": "meta",
+          "fromEnv": True,
+          "instance": "",
+          "profile": "",
+          "register": True,
+          "secret": "",
+          "url": "",
+        },
+        "optspec": {
+          "as": "`$STRING`",
+          "calleropts": "`$MAP`",
+          "station": "`$ANY`",
+        },
+        "strict": True,
         "transport": "wrap",
       },
             "test": {
@@ -156,7 +177,7 @@ def make_config():
           "entity": "`$MAP`",
           "net": "`$MAP`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "base",
       },
             "timeout": {
@@ -166,9 +187,10 @@ def make_config():
         },
         "optspec": {
           "clearTimer": "`$FUNCTION`",
+          "now": "`$FUNCTION`",
           "setTimer": "`$FUNCTION`",
         },
-        "strict": False,
+        "strict": True,
         "transport": "wrap",
       },
         },
@@ -267,6 +289,10 @@ def make_config():
                 },
                 "args": {},
                 "select": {},
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
+                },
               },
             ],
           },
@@ -274,6 +300,64 @@ def make_config():
             "input": "data",
             "name": "list",
             "points": [
+              {
+                "kind": "http",
+                "method": "GET",
+                "orig": "/folders/{id}/notes",
+                "segments": [
+                  {
+                    "lit": "folders",
+                  },
+                  {
+                    "var": "id",
+                  },
+                  {
+                    "lit": "notes",
+                  },
+                ],
+                "parts": [
+                  "folders",
+                  "{id}",
+                  "notes",
+                ],
+                "rename": {},
+                "transform": {
+                  "page": {
+                    "more": "`body.has_more`",
+                  },
+                  "req": "`reqdata`",
+                  "res": "`body.items`",
+                },
+                "args": {
+                  "params": [
+                    {
+                      "name": "id",
+                      "orig": "id",
+                      "type": "`$STRING`",
+                      "kind": "param",
+                      "reqd": True,
+                    },
+                  ],
+                  "query": [
+                    {
+                      "name": "field",
+                      "orig": "fields",
+                      "type": "`$STRING`",
+                      "kind": "query",
+                    },
+                  ],
+                },
+                "select": {
+                  "$action": "note",
+                  "exist": [
+                    "id",
+                  ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
+                },
+              },
               {
                 "kind": "http",
                 "method": "GET",
@@ -288,6 +372,9 @@ def make_config():
                 ],
                 "rename": {},
                 "transform": {
+                  "page": {
+                    "more": "`body.has_more`",
+                  },
                   "req": "`reqdata`",
                   "res": "`body.items`",
                 },
@@ -295,7 +382,7 @@ def make_config():
                   "query": [
                     {
                       "name": "field",
-                      "orig": "field",
+                      "orig": "fields",
                       "type": "`$STRING`",
                       "kind": "query",
                     },
@@ -320,65 +407,10 @@ def make_config():
                     },
                   ],
                 },
-                "select": {
-                  "exist": [
-                    "field",
-                    "order_by",
-                    "order_dir",
-                    "page",
-                  ],
-                },
-              },
-              {
-                "kind": "http",
-                "method": "GET",
-                "orig": "/folders/{id}/notes",
-                "segments": [
-                  {
-                    "lit": "folders",
-                  },
-                  {
-                    "var": "id",
-                  },
-                  {
-                    "lit": "notes",
-                  },
-                ],
-                "parts": [
-                  "folders",
-                  "{id}",
-                  "notes",
-                ],
-                "rename": {},
-                "transform": {
-                  "req": "`reqdata`",
-                  "res": "`body.items`",
-                },
-                "args": {
-                  "params": [
-                    {
-                      "name": "id",
-                      "orig": "id",
-                      "type": "`$STRING`",
-                      "kind": "param",
-                      "reqd": True,
-                    },
-                  ],
-                  "query": [
-                    {
-                      "name": "field",
-                      "orig": "field",
-                      "type": "`$STRING`",
-                      "kind": "query",
-                    },
-                  ],
-                },
-                "select": {
-                  "$action": "note",
-                  "exist": [
-                    "field",
-                    "id",
-                  ],
+                "select": {},
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -421,7 +453,7 @@ def make_config():
                   "query": [
                     {
                       "name": "field",
-                      "orig": "field",
+                      "orig": "fields",
                       "type": "`$STRING`",
                       "kind": "query",
                     },
@@ -429,9 +461,12 @@ def make_config():
                 },
                 "select": {
                   "exist": [
-                    "field",
                     "id",
                   ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -520,6 +555,10 @@ def make_config():
                   "exist": [
                     "id",
                   ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -664,6 +703,10 @@ def make_config():
                 },
                 "args": {},
                 "select": {},
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
+                },
               },
             ],
           },
@@ -671,6 +714,64 @@ def make_config():
             "input": "data",
             "name": "list",
             "points": [
+              {
+                "kind": "http",
+                "method": "GET",
+                "orig": "/notes/{id}/tags",
+                "segments": [
+                  {
+                    "lit": "notes",
+                  },
+                  {
+                    "var": "id",
+                  },
+                  {
+                    "lit": "tags",
+                  },
+                ],
+                "parts": [
+                  "notes",
+                  "{id}",
+                  "tags",
+                ],
+                "rename": {},
+                "transform": {
+                  "page": {
+                    "more": "`body.has_more`",
+                  },
+                  "req": "`reqdata`",
+                  "res": "`body.items`",
+                },
+                "args": {
+                  "params": [
+                    {
+                      "name": "id",
+                      "orig": "id",
+                      "type": "`$STRING`",
+                      "kind": "param",
+                      "reqd": True,
+                    },
+                  ],
+                  "query": [
+                    {
+                      "name": "field",
+                      "orig": "fields",
+                      "type": "`$STRING`",
+                      "kind": "query",
+                    },
+                  ],
+                },
+                "select": {
+                  "$action": "tag",
+                  "exist": [
+                    "id",
+                  ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
+                },
+              },
               {
                 "kind": "http",
                 "method": "GET",
@@ -685,6 +786,9 @@ def make_config():
                 ],
                 "rename": {},
                 "transform": {
+                  "page": {
+                    "more": "`body.has_more`",
+                  },
                   "req": "`reqdata`",
                   "res": "`body.items`",
                 },
@@ -692,7 +796,7 @@ def make_config():
                   "query": [
                     {
                       "name": "field",
-                      "orig": "field",
+                      "orig": "fields",
                       "type": "`$STRING`",
                       "kind": "query",
                     },
@@ -717,65 +821,10 @@ def make_config():
                     },
                   ],
                 },
-                "select": {
-                  "exist": [
-                    "field",
-                    "order_by",
-                    "order_dir",
-                    "page",
-                  ],
-                },
-              },
-              {
-                "kind": "http",
-                "method": "GET",
-                "orig": "/notes/{id}/tags",
-                "segments": [
-                  {
-                    "lit": "notes",
-                  },
-                  {
-                    "var": "id",
-                  },
-                  {
-                    "lit": "tags",
-                  },
-                ],
-                "parts": [
-                  "notes",
-                  "{id}",
-                  "tags",
-                ],
-                "rename": {},
-                "transform": {
-                  "req": "`reqdata`",
-                  "res": "`body.items`",
-                },
-                "args": {
-                  "params": [
-                    {
-                      "name": "id",
-                      "orig": "id",
-                      "type": "`$STRING`",
-                      "kind": "param",
-                      "reqd": True,
-                    },
-                  ],
-                  "query": [
-                    {
-                      "name": "field",
-                      "orig": "field",
-                      "type": "`$STRING`",
-                      "kind": "query",
-                    },
-                  ],
-                },
-                "select": {
-                  "$action": "tag",
-                  "exist": [
-                    "field",
-                    "id",
-                  ],
+                "select": {},
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -818,7 +867,7 @@ def make_config():
                   "query": [
                     {
                       "name": "field",
-                      "orig": "field",
+                      "orig": "fields",
                       "type": "`$STRING`",
                       "kind": "query",
                     },
@@ -826,9 +875,12 @@ def make_config():
                 },
                 "select": {
                   "exist": [
-                    "field",
                     "id",
                   ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -917,6 +969,10 @@ def make_config():
                   "exist": [
                     "id",
                   ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -993,6 +1049,10 @@ def make_config():
                 },
                 "args": {},
                 "select": {},
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
+                },
               },
             ],
           },
@@ -1000,6 +1060,64 @@ def make_config():
             "input": "data",
             "name": "list",
             "points": [
+              {
+                "kind": "http",
+                "method": "GET",
+                "orig": "/tags/{id}/notes",
+                "segments": [
+                  {
+                    "lit": "tags",
+                  },
+                  {
+                    "var": "id",
+                  },
+                  {
+                    "lit": "notes",
+                  },
+                ],
+                "parts": [
+                  "tags",
+                  "{id}",
+                  "notes",
+                ],
+                "rename": {},
+                "transform": {
+                  "page": {
+                    "more": "`body.has_more`",
+                  },
+                  "req": "`reqdata`",
+                  "res": "`body.items`",
+                },
+                "args": {
+                  "params": [
+                    {
+                      "name": "id",
+                      "orig": "id",
+                      "type": "`$STRING`",
+                      "kind": "param",
+                      "reqd": True,
+                    },
+                  ],
+                  "query": [
+                    {
+                      "name": "field",
+                      "orig": "fields",
+                      "type": "`$STRING`",
+                      "kind": "query",
+                    },
+                  ],
+                },
+                "select": {
+                  "$action": "note",
+                  "exist": [
+                    "id",
+                  ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
+                },
+              },
               {
                 "kind": "http",
                 "method": "GET",
@@ -1014,6 +1132,9 @@ def make_config():
                 ],
                 "rename": {},
                 "transform": {
+                  "page": {
+                    "more": "`body.has_more`",
+                  },
                   "req": "`reqdata`",
                   "res": "`body.items`",
                 },
@@ -1021,7 +1142,7 @@ def make_config():
                   "query": [
                     {
                       "name": "field",
-                      "orig": "field",
+                      "orig": "fields",
                       "type": "`$STRING`",
                       "kind": "query",
                     },
@@ -1046,65 +1167,10 @@ def make_config():
                     },
                   ],
                 },
-                "select": {
-                  "exist": [
-                    "field",
-                    "order_by",
-                    "order_dir",
-                    "page",
-                  ],
-                },
-              },
-              {
-                "kind": "http",
-                "method": "GET",
-                "orig": "/tags/{id}/notes",
-                "segments": [
-                  {
-                    "lit": "tags",
-                  },
-                  {
-                    "var": "id",
-                  },
-                  {
-                    "lit": "notes",
-                  },
-                ],
-                "parts": [
-                  "tags",
-                  "{id}",
-                  "notes",
-                ],
-                "rename": {},
-                "transform": {
-                  "req": "`reqdata`",
-                  "res": "`body.items`",
-                },
-                "args": {
-                  "params": [
-                    {
-                      "name": "id",
-                      "orig": "id",
-                      "type": "`$STRING`",
-                      "kind": "param",
-                      "reqd": True,
-                    },
-                  ],
-                  "query": [
-                    {
-                      "name": "field",
-                      "orig": "field",
-                      "type": "`$STRING`",
-                      "kind": "query",
-                    },
-                  ],
-                },
-                "select": {
-                  "$action": "note",
-                  "exist": [
-                    "field",
-                    "id",
-                  ],
+                "select": {},
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -1147,7 +1213,7 @@ def make_config():
                   "query": [
                     {
                       "name": "field",
-                      "orig": "field",
+                      "orig": "fields",
                       "type": "`$STRING`",
                       "kind": "query",
                     },
@@ -1155,9 +1221,12 @@ def make_config():
                 },
                 "select": {
                   "exist": [
-                    "field",
                     "id",
                   ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],
@@ -1246,6 +1315,10 @@ def make_config():
                   "exist": [
                     "id",
                   ],
+                },
+                "response": {
+                  "kind": "json",
+                  "media": "application/json",
                 },
               },
             ],

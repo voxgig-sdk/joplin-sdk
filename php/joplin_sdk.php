@@ -22,7 +22,7 @@ use Voxgig\Struct\Struct;
 // (_retry, _cache, _metrics, ...); allow them explicitly (PHP 8.2+
 // deprecates implicit dynamic properties).
 #[\AllowDynamicProperties]
-class JoplinSDK
+class JoplinSDK implements \JsonSerializable
 {
     public string $mode;
     public array $features;
@@ -66,10 +66,11 @@ class JoplinSDK
 
         // Add features in the resolved order (make_options puts an explicit
         // list order first, else defaults to test-first). Ordering matters: the
-        // `test` feature installs the base mock transport and the transport
-        // features (retry/cache/netsim/proxy/ratelimit) wrap whatever is
+        // `test` feature installs the base mock transport and the features
+        // whose model declares `transport: 'wrap'` wrap whatever is
         // current, so `test` must be added before them to sit at the base.
         $feature_opts = JoplinHelpers::to_map(Struct::getprop($this->options, "feature"));
+        $placed = [];
         if ($feature_opts) {
             $featureorder = Struct::getpath($this->options, "__derived__.featureorder");
             if (is_array($featureorder)) {
@@ -78,14 +79,14 @@ class JoplinSDK
                     if ($fopts && isset($fopts["active"]) && $fopts["active"] === true) {
                         // An active name with no generated feature class is
                         // legal when an extend-supplied instance carries that
-                        // name (station's adopt path): the instance is added
-                        // below, positioned by its own __after__ entry, so
-                        // skip it here rather than add a BaseFeature stray
-                        // that would silently shift feature positions.
+                        // name (station's adopt path): the instance takes the
+                        // slot the order gives its name.
                         if (!JoplinFeatures::has_feature($fname)) {
                             foreach ($extend_val as $ef) {
                                 if (is_object($ef) && method_exists($ef, 'get_name')
                                     && $fname === $ef->get_name()) {
+                                    $placed[] = $ef;
+                                    ($utility->feature_add)($this->_rootctx, $ef);
                                     continue 2;
                                 }
                             }
@@ -96,9 +97,15 @@ class JoplinSDK
             }
         }
 
-        // Add extension features.
+        // An extend feature is active by its option, else by its own flag.
         foreach ($extend_val as $f) {
-            if (is_object($f) && method_exists($f, 'get_name')) {
+            if (!is_object($f) || !method_exists($f, 'get_name') || in_array($f, $placed, true)) {
+                continue;
+            }
+            $fopts = JoplinHelpers::to_map($feature_opts[$f->get_name()] ?? null);
+            $fa = $fopts ? ($fopts["active"] ?? null) : null;
+            $own = method_exists($f, 'get_active') ? $f->get_active() : ($f->active ?? null);
+            if (true === $fa || (null === $fa && true === $own)) {
                 ($utility->feature_add)($this->_rootctx, $f);
             }
         }
@@ -115,6 +122,19 @@ class JoplinSDK
     {
         $out = Struct::clone($this->options);
         return is_array($out) ? $out : [];
+    }
+
+    // The options hold the credential, so the default print and json form
+    // name the client and nothing more; options_map() is the way to read
+    // them back.
+    public function jsonSerialize(): array
+    {
+        return ['name' => 'Joplin'];
+    }
+
+    public function __debugInfo(): array
+    {
+        return $this->jsonSerialize();
     }
 
     public function get_utility()
@@ -143,7 +163,13 @@ class JoplinSDK
         $path = Struct::getprop($fetchargs, "path") ?? "";
         $path = is_string($path) ? $path : "";
         $method_val = Struct::getprop($fetchargs, "method") ?? "GET";
-        $method_val = is_string($method_val) ? $method_val : "GET";
+        $method_val = strtoupper(is_string($method_val) && '' !== $method_val ? $method_val : "GET");
+        $allow_method = Struct::getpath($opts, "allow.method");
+        if (!JoplinPrepareMethod::allowed($allow_method, $method_val)) {
+            return ($utility->make_error)($ctx, $ctx->make_error("spec_method_allow",
+                "Method \"" . $method_val . "\" not allowed by SDK option allow.method value: \"" .
+                (is_string($allow_method) ? $allow_method : "") . "\""));
+        }
         $params = JoplinHelpers::to_map(Struct::getprop($fetchargs, "params")) ?? [];
         $query = JoplinHelpers::to_map(Struct::getprop($fetchargs, "query")) ?? [];
         $headers = ($utility->prepare_headers)($ctx);
@@ -169,6 +195,20 @@ class JoplinSDK
             foreach ($uh as $k => $v) {
                 $ctx->spec->headers[$k] = $v;
             }
+        }
+
+        // A raw request has no point to declare its response type, so it asks
+        // for the JSON it reads: an API that negotiates on Accept otherwise
+        // answers in its own default format. A caller's own accept wins.
+        $has_accept = false;
+        foreach (array_keys($ctx->spec->headers) as $k) {
+            if (strtolower((string)$k) === 'accept') {
+                $has_accept = true;
+                break;
+            }
+        }
+        if (!$has_accept) {
+            $ctx->spec->headers['accept'] = 'application/json';
         }
 
         [$_, $err] = ($utility->prepare_auth)($ctx);
@@ -198,8 +238,7 @@ class JoplinSDK
     // Is this raw-access op permitted by the SDK's allow.op option?
     private function op_allowed(string $op): bool
     {
-        $allow_op = Struct::getpath($this->options, "allow.op");
-        return is_string($allow_op) && str_contains($allow_op, $op);
+        return JoplinPrepareMethod::allowed(Struct::getpath($this->options, "allow.op"), $op);
     }
 
     private function op_denied(string $op): array
@@ -242,7 +281,7 @@ class JoplinSDK
         [$fetched, $fetch_err] = ($utility->fetcher)($ctx, $url, $fetchdef);
 
         if ($fetch_err) {
-            return ["ok" => false, "err" => $fetch_err];
+            return ["ok" => false, "err" => ($utility->clean)($ctx, $fetch_err)];
         }
 
         if ($fetched === null) {
@@ -262,6 +301,7 @@ class JoplinSDK
             $no_body = $status === 204 || $status === 304 || (string)$content_length === "0";
 
             $json_data = null;
+            $body_err = null;
             if (!$no_body) {
                 $jf = Struct::getprop($fetched, "json");
                 if (is_callable($jf)) {
@@ -272,14 +312,29 @@ class JoplinSDK
                         $json_data = null;
                     }
                 }
+                if (true === Struct::getprop($fetched, "unreadable")) {
+                    $failed = ($status >= 200 && $status < 300) ? null : $ctx->make_error(
+                        "request_status",
+                        "request: {$status}: " . (string)Struct::getprop($fetched, "statusText"));
+                    $sent = $fetchdef["headers"] ?? [];
+                    if (JoplinFetcher::usesDefault($ctx)) {
+                        $sent = JoplinFetcher::sentHeaders($sent);
+                    }
+                    $body_err = JoplinResultBody::unreadable($ctx, $status, $headers,
+                        Struct::getprop($fetched, "body"), $sent, $failed);
+                }
             }
 
-            return [
-                "ok" => $status >= 200 && $status < 300,
+            $out = [
+                "ok" => null === $body_err && $status >= 200 && $status < 300,
                 "status" => $status,
                 "headers" => Struct::getprop($fetched, "headers"),
                 "data" => $json_data,
             ];
+            if (null !== $body_err) {
+                $out["err"] = ($utility->clean)($ctx, $body_err);
+            }
+            return $out;
         }
 
         return [
@@ -298,8 +353,8 @@ class JoplinSDK
     // HTTP 200 as a top-level `errors` array, so status alone would report
     // a failed query as ok.
     //
-    // NOTE: like direct, this bypasses the feature pipeline — no retry,
-    // ratelimit or paging features apply.
+    // NOTE: like direct, this bypasses the feature pipeline: no feature
+    // hook runs on this path.
     public function graphql(string $query, ?array $variables = null, ?array $ctrl = null): mixed
     {
         if (!$this->op_allowed("graphql")) {

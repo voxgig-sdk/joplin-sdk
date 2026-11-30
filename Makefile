@@ -2,13 +2,14 @@
 # on every `npm run generate` in .sdk/; publication details live in the
 # model (.sdk/model/target/<target>.aontu, `publish` section).
 #
-# Every port gets a git release tag <target>/vX.Y.Z. Ports with an ACTIVE
-# registry also publish a package there. Credentials are injected at exec
-# time by the boru key vault (https://github.com/boru-lang/boru) — never
-# stored on disk or passed on the command line.
+# Every port gets a git release tag <target>/vX.Y.Z, except ts, tagged
+# vX.Y.Z. Ports with an ACTIVE registry and a publish recipe also publish
+# a package there. Credentials are injected at exec time by the boru key
+# vault (https://github.com/boru-lang/boru) — never stored on disk or
+# passed on the command line.
 #
 # Publication state (from the model):
-#   c        none (publish pending: deploy publishes the git tag only)
+#   c        tag-only
 #   go       tag-only
 #   go-cli   tag-only
 #   go-mcp   tag-only
@@ -33,7 +34,6 @@
 SHELL := /bin/bash
 
 GITHUB_ALIAS ?= github
-NONE_ALIAS ?= none
 LUAROCKS_ALIAS ?= luarocks
 PACKAGIST_ALIAS ?= packagist
 PYPI_ALIAS ?= pypi
@@ -52,7 +52,7 @@ deploy:
 	@echo "Deployment is per-target — pick one (each upload is irreversible):"
 	@echo "  make deploy-<target>    targets: $(TARGETS)"
 	@echo "Registry state is set in the model (.sdk/model/target/<t>.aontu):"
-	@echo "  deploy-c        none publish pending (deploy = git tag only)"
+	@echo "  deploy-c        tag-only"
 	@echo "  deploy-go       tag-only"
 	@echo "  deploy-go-cli   tag-only"
 	@echo "  deploy-go-mcp   tag-only"
@@ -67,7 +67,7 @@ deploy-dry: $(addprefix deploy-dry-,$(TARGETS))
 	@echo "deploy-dry: all targets rehearsed OK ($(TARGETS))"
 
 deploy-c:
-	@echo "deploy-c: none publication is pending — publishing the git tag only."
+	@echo "deploy-c: tag-only port — publishing the git tag."
 	boru vault exec --for=github=$(GITHUB_ALIAS) -- $(MAKE) tag-push-c
 
 deploy-dry-c:
@@ -79,13 +79,13 @@ tag-push-c:
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
 	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-c: no GITHUB_TOKEN in env — run via make deploy-c (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
-	echo "pushed $$tag (none publication pending — tag-only deploy)"
+	echo "pushed $$tag (tag-only port)"
 
 deploy-go:
 	boru vault exec --for=github=$(GITHUB_ALIAS) -- $(MAKE) -C go publish
@@ -104,13 +104,15 @@ tag-push-go-cli:
 	@set -e; tag="go-cli/v0.0.1"; \
 	token="$${GITHUB_TOKEN:-$$GH_TOKEN}"; \
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
-	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
+	  echo "[dry-run] boru filler token detected: would check that origin has go/v0.0.1, then create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-go-cli: no GITHUB_TOKEN in env — run via make deploy-go-cli (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
+	if [ -z "$$(git -c http.extraheader="$$hdr" ls-remote --tags "$$url" "refs/tags/go/v0.0.1")" ]; then \
+	  echo "tag-push-go-cli: go.mod requires the SDK at go/v0.0.1, which origin does not have yet: deploy that first."; exit 1; fi; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
 	echo "pushed $$tag (tag-only port)"
 
@@ -125,13 +127,15 @@ tag-push-go-mcp:
 	@set -e; tag="go-mcp/v0.0.1"; \
 	token="$${GITHUB_TOKEN:-$$GH_TOKEN}"; \
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
-	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
+	  echo "[dry-run] boru filler token detected: would check that origin has go/v0.0.1, then create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-go-mcp: no GITHUB_TOKEN in env — run via make deploy-go-mcp (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
+	if [ -z "$$(git -c http.extraheader="$$hdr" ls-remote --tags "$$url" "refs/tags/go/v0.0.1")" ]; then \
+	  echo "tag-push-go-mcp: go.mod requires the SDK at go/v0.0.1, which origin does not have yet: deploy that first."; exit 1; fi; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
 	echo "pushed $$tag (tag-only port)"
 
@@ -148,13 +152,13 @@ tag-push-lua:
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
 	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-lua: no GITHUB_TOKEN in env — run via make deploy-lua (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
-	echo "pushed $$tag (luarocks publication pending — tag-only deploy)"
+	echo "pushed $$tag (luarocks publication is pending — tag-only deploy)"
 
 deploy-php:
 	@echo "deploy-php: packagist publication is pending — publishing the git tag only."
@@ -169,13 +173,13 @@ tag-push-php:
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
 	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-php: no GITHUB_TOKEN in env — run via make deploy-php (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
-	echo "pushed $$tag (packagist publication pending — tag-only deploy)"
+	echo "pushed $$tag (packagist publication is pending — tag-only deploy)"
 
 deploy-py:
 	@echo "deploy-py: pypi publication is pending — publishing the git tag only."
@@ -190,13 +194,13 @@ tag-push-py:
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
 	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-py: no GITHUB_TOKEN in env — run via make deploy-py (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
-	echo "pushed $$tag (pypi publication pending — tag-only deploy)"
+	echo "pushed $$tag (pypi publication is pending — tag-only deploy)"
 
 deploy-rb:
 	@echo "deploy-rb: rubygems publication is pending — publishing the git tag only."
@@ -211,13 +215,13 @@ tag-push-rb:
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
 	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-rb: no GITHUB_TOKEN in env — run via make deploy-rb (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
-	echo "pushed $$tag (rubygems publication pending — tag-only deploy)"
+	echo "pushed $$tag (rubygems publication is pending — tag-only deploy)"
 
 deploy-ts:
 	@echo "deploy-ts: npm publication is pending — publishing the git tag only."
@@ -227,15 +231,15 @@ deploy-dry-ts:
 	boru vault exec --dry-run --for=github=$(GITHUB_ALIAS) -- $(MAKE) tag-push-ts
 
 tag-push-ts:
-	@set -e; tag="ts/v0.0.1"; \
+	@set -e; tag="v0.0.1"; \
 	token="$${GITHUB_TOKEN:-$$GH_TOKEN}"; \
 	if [ "$$token" = "$(BORU_DRY_RUN_FILLER)" ]; then \
 	  echo "[dry-run] boru filler token detected: would create (if missing) and push tag $$tag; nothing pushed."; exit 0; fi; \
 	if [ -z "$$token" ]; then echo "tag-push-ts: no GITHUB_TOKEN in env — run via make deploy-ts (boru vault exec)"; exit 1; fi; \
+	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
+	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
 	  echo "tag $$tag already exists — pushing existing tag"; \
 	else git tag -a "$$tag" -m "Release $$tag"; fi; \
-	url=$$(git remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#'); \
-	hdr="AUTHORIZATION: basic $$(printf 'x-access-token:%s' "$$token" | base64 | tr -d '\n')"; \
 	git -c http.extraheader="$$hdr" push "$$url" "$$tag"; \
-	echo "pushed $$tag (npm publication pending — tag-only deploy)"
+	echo "pushed $$tag (npm publication is pending — tag-only deploy)"

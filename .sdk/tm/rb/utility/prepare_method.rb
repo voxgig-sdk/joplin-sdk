@@ -7,7 +7,7 @@ module JoplinUtilities
   # exposes `update` as POST or PATCH, not the PUT the op name implies.
   # Only fall back to the op-name convention when the point has no method.
   PrepareMethod = ->(ctx) {
-    method = VoxgigStruct.getprop(ctx.point, "method")
+    method = JoplinStruct.getprop(ctx.point, "method")
     next method.upcase if method.is_a?(String) && "" != method
     # No default: an op name outside the convention resolves to no method,
     # exactly as the ts reference (`methodMap[key]` is undefined there).
@@ -15,4 +15,10 @@ module JoplinUtilities
     # shared corpus (prepareMethod, opname "bad" -> null) pins it now.
     METHOD_MAP[ctx.op.name]
   }
+
+  # Whether a comma-separated allow option names the item: whole names, any case.
+  def self.allowed(names, item)
+    want = item.is_a?(String) ? item.upcase : ""
+    "" != want && names.is_a?(String) && names.split(",").any? { |name| name.strip.upcase == want }
+  end
 end

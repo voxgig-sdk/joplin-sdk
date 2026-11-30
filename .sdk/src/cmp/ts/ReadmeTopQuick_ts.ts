@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, isHttpBasicAuth, packageName, envName, entityIdField, entityOps, opRequestShape, safeVarName, exampleVarName, jsKey, matchArg, idLiteral , serverVariables} from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, packageName, envName, entityIdField, entityOps, opRequestShape, safeVarName, exampleVarName, jsKey, listMatchArg, matchExampleItems, entityClassName, entityCollection, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,12 +8,6 @@ import {
 } from '@voxgig/apidef'
 
 import { exampleValue } from './utility_ts'
-
-
-function listMatchArg(ent: any): string {
-  const idF = entityIdField(ent)
-  return matchArg('ts', ent, 'list', idF, idLiteral(ent, 'list', idF))
-}
 
 
 const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
@@ -28,14 +22,14 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
   // - makeOptions refuses rather than request a URL with a literal
   // {account_id} in it - so a quickstart that omits them is a quickstart
   // that throws on its first line.
-  const svarLines = serverVariables(model)
+  const svarLines = fact(model.main[KIT], 'server').filter((v: any) => v.required)
     .map((v: any) => `\n    ${v.name}: '<${v.name}>',`).join('')
   const serverField = '' === svarLines ? '' :
     `\n  // Required: this API's server URL is templated on these.\n  server: {${svarLines}\n  },`
 
   const ctorFields = (authActive
     ? `\n  apikey: process.env.${envName(model)}_APIKEY,${
-      isHttpBasicAuth(model) ? `\n  secret: process.env.${envName(model)}_SECRET,` : ''}`
+      fact(model.main[KIT], 'auth').secret ? `\n  secret: process.env.${envName(model)}_SECRET,` : ''}`
     : '') + serverField
 
   const ctor = '' === ctorFields
@@ -57,10 +51,10 @@ const client = ${ctor}
     let hasCall = false
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eName.toLowerCase()}s (returns ${eName}Entity[] — .data() for the record)
-const ${eVar}s = await client.${eName}().list(${listMatchArg(exampleEntity)})
-for (const ${eVar} of ${eVar}s) {
-  console.log(${eVar})
+      Content(`// List all ${entityItemsPhrase(eName)} (returns ${entityClassName(exampleEntity, entityCollection(model))}[], one entity per record)
+const ${entityListVar(eVar, 'ts')} = await client.${eName}().list(${listMatchArg('ts', exampleEntity)})
+for (const ${eVar} of ${entityListVar(eVar, 'ts')}) {
+  console.log(${eVar}.data())
 }
 `)
       hasCall = true
@@ -83,8 +77,7 @@ for (const ${eVar} of ${eVar}s) {
       const loadOp = nestedEntity.op && nestedEntity.op.load
 
       const neIdF = entityIdField(nestedEntity)
-      const neMatchLines = opRequestShape(nestedEntity, 'load').items
-        .filter((it: any) => !it.optional || it.name === neIdF)
+      const neMatchLines = matchExampleItems(nestedEntity, 'load', neIdF)
         .sort((a: any, b: any) =>
           (a.name === neIdF ? 1 : 0) - (b.name === neIdF ? 1 : 0))
         .map((it: any) =>
@@ -92,19 +85,28 @@ for (const ${eVar} of ${eVar}s) {
             it.name === neIdF ? 'example_id' : 'example_' + it.name)},`)
 
       Content(`
-// Load a specific ${neName.toLowerCase()} (returns a ${neName})
+// Load a specific ${neName.toLowerCase()} (returns the entity, ${/^[aeiou]/i.test(neName) ? 'an' : 'a'} ${entityClassName(nestedEntity, entityCollection(model))})
 const ${neVar} = await client.${neName}().load({
 ${neMatchLines.join('\n')}
 })
-console.log(${neVar})
+console.log(${neVar}.data())
 `)
       hasCall = true
     }
 
     if (!hasCall && opnames.includes('load')) {
-      Content(`// Load ${eName.toLowerCase()} data (returns a ${eName})
-const ${eVar} = await client.${eName}().load()
-console.log(${eVar})
+      // The id and every required parameter: a load without them has no route.
+      const idF = entityIdField(exampleEntity)
+      const loadItems = matchExampleItems(exampleEntity, 'load', idF)
+        .sort((a: any, b: any) =>
+          (a.name === idF ? 1 : 0) - (b.name === idF ? 1 : 0))
+        .map((it: any) =>
+          `  ${jsKey(it.name)}: ${exampleValue(exampleEntity, exampleEntity.op && exampleEntity.op.load, it.name,
+            it.name === idF ? 'example_id' : 'example_' + it.name)},`)
+      const loadArg = 0 < loadItems.length ? `{\n${loadItems.join('\n')}\n}` : ''
+      Content(`// Load a specific ${eName.toLowerCase()} (returns the entity, ${/^[aeiou]/i.test(eName) ? 'an' : 'a'} ${entityClassName(exampleEntity, entityCollection(model))})
+const ${eVar} = await client.${eName}().load(${loadArg})
+console.log(${eVar}.data())
 `)
       hasCall = true
     }

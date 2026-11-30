@@ -4,6 +4,7 @@ declare class Result {
     statusText: string;
     headers: Record<string, string>;
     body?: any;
+    text?: string;
     err?: any;
     resdata?: any;
     resmatch?: any;

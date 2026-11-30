@@ -2,9 +2,12 @@
 import * as Path from 'node:path'
 
 import {
-  cmp, each, deriveEntityNames,
-  File, Content, Fragment, Slot, goModule, goVersion
+  cmp, each, deriveEntityNames, entityIdField, mcpTools, matchArg, listMatchArg, dataArg, idLiteral,
+  consumedTarget, fact, targetFeatures,
+  File, Content, Fragment, Slot, goModule, goVersion, packageVersion, MCP_WRITE_OPS
 } from '@voxgig/sdkgen'
+
+import type { McpTool } from '@voxgig/sdkgen'
 
 import type {
   ModelEntity,
@@ -18,8 +21,8 @@ import {
 
 const MCP_GO_SDK_VERSION = 'v1.6.0'
 
-// go.sum entries for MCP_GO_SDK_VERSION and its transitive deps. The sibling
-// SDK dep needs no entry (path replace). Deterministic because the version
+// go.sum entries for MCP_GO_SDK_VERSION and its transitive deps. The Go SDK
+// has none: a local build reads it through go.work. Deterministic because the version
 // is pinned above — regenerate with `go mod tidy` and update BOTH constants
 // together when bumping MCP_GO_SDK_VERSION.
 const MCP_GO_SDK_GOSUM = `github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
@@ -45,212 +48,358 @@ golang.org/x/tools v0.42.0/go.mod h1:Ma6lCIwGZvHK6XtgbswSoWroEkhugApmsXyrUmBhfr0
 `
 
 
+type ToolSpec = {
+  type: string, field: string, key: string, optional: boolean, help: string,
+  summary: string, verb: string, returns: string, annotations: string,
+}
+
+// What each tool takes and says. `field` is the argument the operation reads.
+// The list, load and remove help depends on the entities a tool serves; see specOf.
+const TOOL_SPEC: Record<string, ToolSpec> = {
+  list: {
+    type: 'ListArgs', field: 'Query', key: 'query', optional: true,
+    help: 'optional filter map',
+    summary: 'records', verb: 'List records from',
+    returns: 'the records under `items`', annotations: 'ReadOnlyHint: true',
+  },
+  load: {
+    type: 'LoadArgs', field: 'Query', key: 'query', optional: false,
+    help: 'match map naming the record',
+    summary: 'one record', verb: 'Load one record from',
+    returns: 'the record', annotations: 'ReadOnlyHint: true',
+  },
+  create: {
+    type: 'CreateArgs', field: 'Data', key: 'data', optional: false,
+    help: "the new record's fields",
+    summary: 'a new record', verb: 'Create a record in',
+    returns: 'the created record', annotations: 'DestructiveHint: hint(false)',
+  },
+  update: {
+    type: 'UpdateArgs', field: 'Data', key: 'data', optional: false,
+    help: "the record's id and the fields to change",
+    summary: "change a record's fields", verb: 'Update a record in',
+    returns: 'the updated record', annotations: 'DestructiveHint: hint(true)',
+  },
+  patch: {
+    type: 'PatchArgs', field: 'Data', key: 'data', optional: false,
+    help: "the record's id and only the fields to change",
+    summary: "change some of a record's fields", verb: 'Patch a record in',
+    returns: 'the patched record', annotations: 'DestructiveHint: hint(true)',
+  },
+  remove: {
+    type: 'RemoveArgs', field: 'Query', key: 'query', optional: false,
+    help: 'match map naming the record',
+    summary: 'delete a record', verb: 'Remove a record from',
+    returns: 'the removed record', annotations: 'DestructiveHint: hint(true)',
+  },
+}
+
+
+// A tool's spec for the entities it serves: a list says which of them need a
+// parent, and the first page only when the SDK pages; a load or remove shows
+// the match its entities share, if they share one.
+function specOf(tool: McpTool, paging: boolean): ToolSpec {
+  const spec = { ...TOOL_SPEC[tool.op] }
+  const names = entityNames(tool)
+  if ('list' === tool.op) {
+    const parented = tool.entities.filter((ent: any) => '{}' !== listMatchArg('json', ent))
+      .map((ent: any) => String(ent.name).toLowerCase())
+    const rest = paging ? 'omit it for the first page' : 'omit it to list without a filter'
+    spec.optional = parented.length < names.length
+    spec.help = 0 === parented.length ? 'optional filter map; ' + rest :
+      !spec.optional ? 'filter map naming the parent the records are listed under' :
+        'filter map; ' + phrase(parented) + (1 < parented.length ? ' need' : ' needs') +
+        ' one naming the parent, and for the others ' + rest
+    spec.summary = paging ? 'first page of records' : 'records'
+    spec.returns = paging ? 'the first page of records under `items`' : 'the records under `items`'
+  }
+  else if ('load' === tool.op || 'remove' === tool.op) {
+    const matches = [...new Set(tool.entities.map((ent: any) => {
+      const idF = entityIdField(ent)
+      return JSON.stringify(JSON.parse(matchArg('json', ent, tool.op, idF, idLiteral(ent, tool.op, idF))))
+    }))]
+    spec.help = 1 !== matches.length ? spec.help + ' by its identifying fields' :
+      '{}' === matches[0] ? 'empty match map, as the record needs no naming' :
+        spec.help + ', such as ' + matches[0]
+  }
+  return spec
+}
+
+
+function entityNames(tool: McpTool): string[] {
+  return tool.entities.map((ent: any) => String(ent.name).toLowerCase())
+}
+
+
+// The arguments an agent sends to the tool, for its first entity. A list
+// sends a query only for a route parameter it must fill.
+function toolExample(tool: McpTool): string {
+  const ent: any = tool.entities[0]
+  const name = String(ent.name).toLowerCase()
+  const spec = TOOL_SPEC[tool.op]
+  const idF = entityIdField(ent)
+  const arg = 'Data' === spec.field ? dataArg('json', ent, tool.op, idF) :
+    matchArg('json', ent, tool.op, idF, idLiteral(ent, tool.op, idF))
+  return 'list' === tool.op && '{}' === arg ? `{ "entity": "${name}" }` :
+    `{ "entity": "${name}", "${spec.key}": ${arg} }`
+}
+
+
+function phrase(items: string[]): string {
+  return items.length < 2 ? items.join('') :
+    items.slice(0, -1).join(', ') + ' and ' + items[items.length - 1]
+}
+
+
+// A Go struct tag value carries its quotes escaped.
+function tagText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+
+type Need = { kind: string, name: string, value: string, note: string, row: string, help: string }
+
+// What a run reads from the environment beyond the base URL: the credential
+// and each server variable the API requires, with an example value each.
+function environment(model: any): Need[] {
+  const kit = model.main[KIT]
+  const auth = fact(kit, 'auth')
+  const env = fact(kit, 'env')
+  return [
+    ...(auth.apikey ? [{ kind: 'apikey', name: env.apikey, value: 'apikey_xxx', note: 'API key',
+      row: 'API key sent with every request.', help: 'api key' }] : []),
+    ...(auth.secret ? [{ kind: 'secret', name: env.secret, value: 'secret_xxx', note: 'API secret',
+      row: 'Secret sent with the API key, as HTTP Basic credentials.', help: 'api secret' }] : []),
+    ...(fact(kit, 'server') as any[]).filter((v: any) => v.required).map((v: any) => ({
+      kind: 'server', name: env.server[v.name],
+      value: 'your-' + v.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      note: `the ${v.name} of the API URL`,
+      row: `The \`${v.name}\` variable of the API's server URL, which has no default.`,
+      help: `${v.name} in the url`,
+    })),
+  ]
+}
+
+
+// Go that reads the credential and the server variables into the SDK options.
+function readOptions(model: any): string {
+  const kit = model.main[KIT]
+  const env = fact(kit, 'env')
+  const set = (key: string, val: string) =>
+    `\t\tif opts == nil {\n\t\t\topts = map[string]any{}\n\t\t}\n\t\topts[${JSON.stringify(key)}] = ${val}\n`
+  const servers = (fact(kit, 'server') as any[]).filter((v: any) => v.required)
+  const apikey = !fact(kit, 'auth').apikey ? '' :
+    `\tif apikey := os.Getenv(${JSON.stringify(env.apikey)}); apikey != "" {\n` +
+    `\t\topts = map[string]any{"apikey": apikey}\n\t}\n`
+  const secret = !fact(kit, 'auth').secret ? '' :
+    `\tif secret := os.Getenv(${JSON.stringify(env.secret)}); secret != "" {\n` +
+    set('secret', 'secret') + '\t}\n'
+  const vars = 0 === servers.length ? '' :
+    '\tserverVars := map[string]any{}\n' +
+    `\tfor name, key := range map[string]string{${servers.map((v: any) =>
+      JSON.stringify(v.name) + ': ' + JSON.stringify(env.server[v.name])).join(', ')}} {\n` +
+    '\t\tif val := os.Getenv(key); val != "" {\n\t\t\tserverVars[name] = val\n\t\t}\n\t}\n' +
+    '\tif 0 < len(serverVars) {\n' + set('server', 'serverVars') + '\t}\n'
+  return apikey + secret + vars
+}
+
+
 const Main = cmp(function Main(props: any) {
   const { target } = props
   const { model } = props.ctx$
 
-  const org = model.origin || 'voxgig-sdk'
-  const sdkModule = goModule(model, 'go')
+  const sdk = consumedTarget(model, target, props.ctx$.stdrep.SDKREL)
+  const sdkModule = goModule(model, sdk.name)
   const mcpModule = goModule(model, target.name)
+  // What `go build` names the binary when no -o is given.
+  const built = Path.posix.basename(mcpModule)
 
   const entityMap: any = getModelPath(model, `main.${KIT}.entity`)
   deriveEntityNames(entityMap)
-  const entityNames = Object.keys(entityMap).map(n => n.toLowerCase())
-  const entityHelp = entityNames.length > 0 ? entityNames.join(' | ') : '(none)'
+  const entityCount = Object.keys(entityMap).length
 
-  // Slug-based tool name prefix. Goes into `<slug>_list` / `<slug>_load`
-  // tool names so an MCP host with multiple installed SDK servers
-  // sees unambiguous tool ids.
+  // The slug prefixes every tool name, so an MCP host with several SDK
+  // servers installed sees unambiguous tool ids.
   const slugLower = model.name.toLowerCase()
+  const tools = mcpTools(model, target.name)
+  const write = true === target.tool?.write
+  const paging = null != targetFeatures(model, sdk.name).paging
 
   const FRAGMENT = Path.normalize(__dirname + '/../../../src/cmp/go-mcp/fragment')
 
   File({ name: '.gitignore' }, () => Content(`/dist/
 /${model.name}-mcp
-/go-mcp
+/${built}
+/go.work
+/go.work.sum
 `))
 
   const bin = `${model.name}-mcp`
-  const toolList = `${slugLower}_list`
-  const toolLoad = `${slugLower}_load`
-  const entityCount = entityNames.length
-  const entityNoun = entityCount === 1 ? 'entity' : 'entities'
-  const firstEntity = entityNames[0] || 'entity'
+  const toolNames = phrase(tools.map((tool) => '`' + tool.name + '`'))
+  const toolNoun = 1 === tools.length ? 'tool' : 'tools'
+  const first = tools[0]
 
-  // Example entities chosen per-op so a doc example never shows an entity that
-  // doesn't support the op being demonstrated (both tools are always
-  // registered, but a given entity only responds to the ops it exposes).
-  const activeEntityObjs: any[] =
-    Object.values(entityMap).filter((e: any) => e && e.active !== false)
-  const entWithOp = (op: string) => {
-    const e = activeEntityObjs.find(
-      (x: any) => x.op && x.op[op] && x.op[op].active !== false)
-    return e ? String(e.name).toLowerCase() : firstEntity
-  }
-  const listEntity = entWithOp('list')
-  const loadEntity = entWithOp('load')
+  const env = fact(model.main[KIT], 'env')
+  const baseEnv = env.base
+  const needs = environment(model)
+  const keyed = needs.some((need) => 'apikey' === need.kind)
+  const servered = needs.some((need) => 'server' === need.kind)
 
-  const projUpper = String(model.name).toUpperCase().replace(/[^A-Z0-9]/g, '_')
-  const apiKeyEnv = projUpper + '_APIKEY'
-  const baseEnv = projUpper + '_BASE'
+  const toggle = `\`main: kit: target: '${target.name}': tool: write: true\``
+  const writeOps = tools.map((tool) => tool.op).filter((op) => MCP_WRITE_OPS.includes(op))
+  const writeNames = phrase(writeOps)
+  // The write tools the toggle would add, which the model may have none of.
+  const writable = mcpTools(model, target.name, true).map((tool) => tool.op)
+    .filter((op) => MCP_WRITE_OPS.includes(op))
+  const writableNames = phrase(writable)
+  const writeText = 0 < writeOps.length ?
+    `${writeNames.charAt(0).toUpperCase() + writeNames.slice(1)} ${1 < writeOps.length ? 'are' : 'is'} on, as the SDK's model sets
+${toggle}. Each tool carries the MCP hints an agent host reads before calling
+it, listed in the reference below.` : 0 === writable.length ? (write ?
+      `The server only reads: the SDK's model sets ${toggle}, but no entity
+has a create, update, patch or remove a plain call runs.` :
+      'The server only reads: no entity has a create, update, patch or remove a plain call runs.') :
+      `The server only reads. ${writableNames.charAt(0).toUpperCase() + writableNames.slice(1)} ${1 < writable.length ?
+        'become tools' : 'becomes a tool'} too when the
+SDK's own model sets ${toggle}; ${1 < writable.length ? 'they are' : 'it is'} off by default, as an agent calling
+${1 < writable.length ? 'them' : 'it'} changes the API's data.`
 
-  File({ name: 'README.md' }, () => Content(`# ${model.name}-mcp
+  const toggleHowto = 0 === writable.length ? '' : `### ${write ? 'Turn the write tools off' : 'Turn on the write tools'}
 
-[MCP](https://modelcontextprotocol.io) server exposing the ${model.Name} SDK as
-two agent tools — \`${toolList}\` and \`${toolLoad}\` — built on the
-[official Go MCP SDK](https://github.com/modelcontextprotocol/go-sdk) and the
-sibling Go SDK at \`../go\`. Runs over **stdio** (default, for spawnable installs)
-or **streamable HTTP** (one shared server for several agents).
+In the SDK's own model (\`.sdk/model/sdk.aontu\`), then regenerate:
 
-## Examples
-
-\`\`\`sh
-# 1. Build a native binary (-> dist/<os>-<arch>/${bin})
-make build
-
-# 2. Provide credentials via the environment
-export ${apiKeyEnv}=sk_live_xxx
-
-# 3a. Install into Claude Code over stdio (most common)
-claude mcp add --scope user ${slugLower} \\
-  -- /absolute/path/to/${bin} -transport stdio
-
-# 3b. …or run a shared HTTP server instead
-./${bin} -transport http -addr :8080
+\`\`\`
+main: kit: target: '${target.name}': tool: write: ${write ? 'false' : 'true'}
 \`\`\`
 
-Tool-call arguments (what an agent sends):
+`
+
+  const goSdk = '' !== sdk.dir ? `the sibling Go SDK at \`${sdk.path}\`` :
+    sdk.away ? 'the Go SDK in ' + ('' === sdk.url ? 'its own repository' :
+      `[its own repository](${sdk.url})`) : `the Go SDK at \`${sdk.path}\``
+  const here = 'folder' === fact(target, 'place') ? `this \`${target.name}/\` directory` :
+    'the repository root'
+  const source = 'external' === fact(target, 'place') ? 'the SDK project' : 'this repo'
+
+  // go install reads go.mod alone, so only a released SDK tag satisfies it.
+  const sdkVersion = 'v' + packageVersion(model, sdk.name)
+  const installHowto = '' === fact(target, 'tag') ? '' : `### Install with go install
+
+Once this module's release tag is on its repository, Go builds and installs the
+binary without a clone:
+
+\`\`\`sh
+go install ${mcpModule}@latest   # -> $(go env GOPATH)/bin/${built}
+\`\`\`
+
+The binary takes the module's last path element as its name, \`${built}\`.
+
+`
+  const resolveText = `### How the SDK is resolved
+
+\`go.mod\` requires \`${sdkModule}\` at \`${sdkVersion}\`, the SDK's own release
+tag, with no \`replace\`, so \`go install\` and the Go module proxy can resolve it.
+\`make build\` first writes a \`go.work\`, which git ignores, that replaces the SDK
+with ${goSdk}, so a local build reads the SDK
+checkout instead of the release. The release tag of this module is cut
+only once the SDK's own \`${sdkVersion}\` tag is on the repository.
+
+`
+
+  const exports = [...needs.map((need) => [`export ${need.name}=${need.value}`, need.note]),
+    [`export ${baseEnv}=https://api.example.com`,
+      servered ? 'or: the whole API base URL' : 'optional: override the API base URL']]
+  const width = Math.max(...exports.map(([line]) => line.length)) + 1
+  const exportLines = exports.map(([line, note]) => line.padEnd(width) + ' # ' + note).join('\n')
+
+  const exampleCalls = tools.map((tool) =>
+    `// ${tool.name}: ${specOf(tool, paging).summary}\n${toolExample(tool)}`).join('\n\n')
+
+  const howtoCalls = tools.map((tool) => {
+    const spec = specOf(tool, paging)
+    return `### Call the \`${tool.name}\` tool
+
+Args: \`entity\` (required), \`${spec.key}\` (${spec.optional ? 'optional' : 'required'}: ${spec.help}).
+Returns ${spec.returns} as JSON:
 
 \`\`\`jsonc
-// ${toolList}: first page of records
-{ "entity": "${listEntity}" }
-{ "entity": "${listEntity}", "query": { } }
-
-// ${toolLoad}: one record by id
-{ "entity": "${loadEntity}", "query": { "id": 1 } }
+${toolExample(tool)}
 \`\`\`
+`
+  }).join('\n')
 
-> The rest of this guide follows the [Diátaxis](https://diataxis.fr) framework:
-> a hands-on **Tutorial**, task-focused **How-to guides**, a factual
-> **Reference**, and background **Explanation**.
+  const toolRows = tools.map((tool) => {
+    const spec = specOf(tool, paging)
+    const hints = 'ReadOnlyHint: true' === spec.annotations ? 'read-only' :
+      'DestructiveHint: hint(false)' === spec.annotations ? 'additive' : 'destructive'
+    return `| \`${tool.name}\` | \`entity\`, \`${spec.key}\` (${spec.optional ? 'optional' : 'required'} map) | ${spec.returns.charAt(0).toUpperCase() + spec.returns.slice(1)} as JSON | ${hints} |`
+  }).join('\n')
 
-## Tutorial: install and call a tool
+  const entityRows = tools.map((tool) =>
+    `| \`${tool.name}\` | ${entityNames(tool).join(', ')} |`).join('\n')
 
-1. **Build** the server from this \`go-mcp/\` directory:
-
-   \`\`\`sh
-   make build          # -> dist/<os>-<arch>/${bin}
-   \`\`\`
-
-2. **Set your API key:**
-
-   \`\`\`sh
-   export ${apiKeyEnv}=sk_live_xxx
-   \`\`\`
-
-3. **Install it into Claude Code** (stdio transport):
-
-   \`\`\`sh
-   claude mcp add --scope user ${slugLower} \\
-     -- "$PWD"/dist/*/${bin} -transport stdio
-   \`\`\`
-
-4. **Restart Claude Code.** The \`${toolList}\` and \`${toolLoad}\` tools now appear
-   in new sessions. Ask the agent to *"list ${listEntity} using ${slugLower}"*
-   and it calls \`${toolList}\` with \`{"entity":"${listEntity}"}\`.
-
-## How-to guides
-
-### Authenticate and choose an environment
-
-Configuration is read from the environment — nothing is written to disk:
-
-\`\`\`sh
-export ${apiKeyEnv}=sk_live_xxx            # API key
-export ${baseEnv}=https://api.example.com  # optional: override the API base URL
-\`\`\`
-
-Set these in the shell that launches the server (or in the \`claude mcp add\`
-environment) so every tool call is authenticated.
-
-### Run as a shared HTTP server
-
-\`\`\`sh
-./${bin} -transport http -addr :8080
-\`\`\`
-
-Streamable HTTP lets several agents share one running process; stdio (the
-default) spawns a fresh process per client.
-
-### Call the \`${toolList}\` tool
-
-Args: \`entity\` (required), \`query\` (optional filter map). Returns the first
-page of records as JSON:
+  // A server with no tool has nothing to call, list or look up.
+  const callText = null == first ? '' : `Tool-call arguments (what an agent sends):
 
 \`\`\`jsonc
-{ "entity": "${listEntity}" }
+${exampleCalls}
 \`\`\`
 
-### Call the \`${toolLoad}\` tool
+`
 
-Args: \`entity\` (required), \`query\` = \`{"id":N}\` (required). Returns the single
-record as JSON:
+  // The tutorial's steps, numbered by what the API needs set first.
+  const tutorialEnv = 0 === needs.length ? '' : `2. **Set ${phrase([
+    ...(keyed ? ['your API key'] : []),
+    ...(needs.some((need) => 'secret' === need.kind) ? ['secret'] : []),
+    ...(servered ? ['the server variables'] : []),
+  ])}:**
 
-\`\`\`jsonc
-{ "entity": "${loadEntity}", "query": { "id": 1 } }
-\`\`\`
+   \`\`\`sh
+${needs.map((need) => `   export ${need.name}=${need.value}`).join('\n')}
+   \`\`\`
 
-### Cross-compile release binaries
+`
+  const installStep = 0 === needs.length ? 2 : 3
 
-\`\`\`sh
-make build       # native binary for this machine
-make build-all   # linux/darwin/windows x amd64/arm64, under dist/<os>-<arch>/
-\`\`\`
+  const restart = null == first ?
+    `${installStep + 1}. **Restart Claude Code.** The server registers no tools for this SDK, so
+   none appear.` :
+    `${installStep + 1}. **Restart Claude Code.** The ${toolNames} ${toolNoun} now appear in new
+   sessions. Ask the agent to *"${first.op} ${entityNames(first)[0]} using ${slugLower}"*
+   and it calls \`${first.name}\` with \`${toolExample(first).replace(/ /g, '')}\`.`
 
-## Reference
+  const toolRef = null == first ? `The server registers no tools for this SDK.
 
-### Tools
+` : `### Tools
 
-| Tool | Args | Returns |
-|------|------|---------|
-| \`${toolList}\` | \`entity\` (required), \`query\` (optional map) | First page of records as JSON |
-| \`${toolLoad}\` | \`entity\` (required), \`query\` = \`{id:N}\` | Single record as JSON |
+| Tool | Args | Returns | MCP hints |
+|------|------|---------|-----------|
+${toolRows}
+
+A list tool returns an object, \`{ "items": [...] }\`, as MCP requires a tool's
+\`structuredContent\` to be a JSON object; every other tool returns the record
+itself. The same JSON is the result's text content.
 
 On error, a tool returns an MCP error result (\`isError: true\`) whose text is the
 failure message (e.g. unknown entity, or an API error).
 
-### \`Args\` schema
-
-Both tools take the same argument object:
-
-| Field | Type | Notes |
-|-------|------|-------|
-| \`entity\` | string | One of the ${entityCount} supported entities (see below). |
-| \`query\` | object | Optional match map. \`{"id":N}\` for load; omit or \`{}\` for list. |
-
-JSON schemas are emitted by the SDK from the \`Args\` struct's \`json\` /
-\`jsonschema\` tags — no schema is hand-written.
-
-### Transports & flags
-
-| Flag | Default | Purpose |
-|------|---------|---------|
-| \`-transport\` | \`stdio\` | \`stdio\` (spawnable) or \`http\` (streamable HTTP). |
-| \`-addr\` | \`:8080\` | Listen address for the \`http\` transport. |
-
-### Environment variables
-
-| Variable | Purpose |
-|----------|---------|
-| \`${apiKeyEnv}\` | API key sent with every request. |
-| \`${baseEnv}\` | Optional override of the API base URL. |
-
 ### Entities
 
-The ${entityCount} ${entityNoun} valid as the \`entity\` argument:
+Each tool takes as its \`entity\` argument one of the entities that has its
+operation, of the ${entityCount} the SDK has:
 
-${entityHelp}
+| Tool | Entities |
+|------|----------|
+${entityRows}
 
+JSON schemas are emitted by the SDK from each tool's argument struct's
+\`json\` / \`jsonschema\` tags — no schema is hand-written. Each tool's
+\`entity\` is an \`enum\` of the entities in its row, so the server refuses
+any other before it runs a call.
+
+`
+
+  const smoke = null == first ? '' : `
 ### Smoke test via HTTP (raw JSON-RPC)
 
 \`\`\`sh
@@ -269,19 +418,117 @@ curl -sN -X POST http://localhost:18080 \\
   -H 'Content-Type: application/json' \\
   -H 'Accept: application/json, text/event-stream' \\
   -H "Mcp-Session-Id: $SESSION" \\
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"${toolLoad}","arguments":{"entity":"${loadEntity}","query":{"id":1}}}}'
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"${first.name}","arguments":${JSON.stringify(JSON.parse(toolExample(first)))}}}'
+\`\`\`
+`
+
+  File({ name: 'README.md' }, () => Content(`# ${model.name}-mcp
+
+[MCP](https://modelcontextprotocol.io) server exposing the ${model.Name} SDK as
+${0 === tools.length ? 'no agent tools, as no entity has an operation a plain call runs,' :
+  tools.length + ' agent ' + toolNoun + ', ' + toolNames + ','} built on the
+[official Go MCP SDK](https://github.com/modelcontextprotocol/go-sdk) and
+${goSdk}. Runs over **stdio** (default, for spawnable installs)
+or **streamable HTTP** (one shared server for several agents).
+
+${writeText}
+
+## Examples
+
+\`\`\`sh
+# 1. Build a native binary (-> dist/<os>-<arch>/${bin})
+make build
+
+${0 === needs.length ? '' : `# 2. ${keyed ? 'Provide credentials' : 'Configure it'} via the environment
+${needs.map((need) => `export ${need.name}=${need.value}`).join('\n')}
+
+`}# ${installStep}a. Install into Claude Code over stdio (most common)
+claude mcp add --scope user ${slugLower} \\
+  -- /absolute/path/to/${bin} -transport stdio
+
+# ${installStep}b. …or run a shared HTTP server instead
+./${bin} -transport http -addr :8080
 \`\`\`
 
+${callText}> The rest of this guide follows the [Diátaxis](https://diataxis.fr) framework:
+> a hands-on **Tutorial**, task-focused **How-to guides**, a factual
+> **Reference**, and background **Explanation**.
+
+## Tutorial: install and call a tool
+
+1. **Build** the server from ${here}:
+
+   \`\`\`sh
+   make build          # -> dist/<os>-<arch>/${bin}
+   \`\`\`
+
+${tutorialEnv}${installStep}. **Install it into Claude Code** (stdio transport):
+
+   \`\`\`sh
+   claude mcp add --scope user ${slugLower} \\
+     -- "$PWD"/dist/*/${bin} -transport stdio
+   \`\`\`
+
+${restart}
+
+## How-to guides
+
+### ${keyed ? 'Authenticate and choose' : 'Choose'} an environment
+
+Configuration is read from the environment — nothing is written to disk:
+
+\`\`\`sh
+${exportLines}
+\`\`\`
+
+Set ${1 < exports.length ? 'these' : 'it'} in the shell that launches the server (or in the \`claude mcp add\`
+environment) so every tool call ${keyed ? 'is authenticated' : 'reaches the API'}.
+
+### Run as a shared HTTP server
+
+\`\`\`sh
+./${bin} -transport http -addr :8080
+\`\`\`
+
+Streamable HTTP lets several agents share one running process; stdio (the
+default) spawns a fresh process per client.
+
+${howtoCalls}
+${toggleHowto}### Cross-compile release binaries
+
+\`\`\`sh
+make build       # native binary for this machine
+make build-all   # linux/darwin/windows x amd64/arm64, under dist/<os>-<arch>/
+\`\`\`
+
+${installHowto}## Reference
+
+${toolRef}### Transports & flags
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| \`-transport\` | \`stdio\` | \`stdio\` (spawnable) or \`http\` (streamable HTTP). |
+| \`-addr\` | \`:8080\` | Listen address for the \`http\` transport. |
+
+### Environment variables
+
+| Variable | Purpose |
+|----------|---------|
+${needs.map((need) => `| \`${need.name}\` | ${need.row} |\n`).join('')}| \`${baseEnv}\` | ${servered ?
+    'The whole API base URL, in place of the server variables.' :
+    'Optional override of the API base URL.'} |
+${smoke}
 ## Explanation
 
 ### How tools map to the SDK
 
 \`main.go\` builds the SDK client (configured from the environment) and registers
-two tools. Each dispatches on the \`entity\` argument to the matching entity in
-the sibling Go SDK at \`../go\`, calls \`List\` or \`Load\`, unwraps the \`Entity\`
-wrappers to plain data, and returns it as pretty-printed JSON.
+one tool per operation the SDK's entities have. Each dispatches on the
+\`entity\` argument to the matching entity in ${goSdk},
+calls its operation, unwraps the \`Entity\` wrappers to plain data, and returns
+it as pretty-printed JSON, a list under \`items\`.
 
-### Why two transports
+${resolveText}### Why two transports
 
 **stdio** is the standard for agent hosts that spawn a server per client
 (Claude Code's \`claude mcp add\`). **streamable HTTP** keeps one process running
@@ -289,39 +536,39 @@ that many agents can share — handy for a long-lived deployment.
 
 ### Schema generation
 
-The input schema is derived from the \`Args\` Go struct's \`json\` / \`jsonschema\`
-tags at registration time, so the advertised tool schema can never drift from
-the code that consumes it.
+The input schema is derived from each tool's argument struct's \`json\` /
+\`jsonschema\` tags at registration time, so the advertised tool schema can
+never drift from the code that consumes it. The \`entity\` enum comes from the
+same list the tool is registered for.
 
 ## Generated by
 
-sdkgen \`go-mcp\` target. See the target source under \`.sdk/src/cmp/go-mcp/\` in
-this repo, or upstream at
-\`github.com/voxgig/sdkgen/project/.sdk/src/cmp/go-mcp/\`.
+sdkgen \`${target.name}\` target. See the target source under \`.sdk/src/cmp/${target.name}/\` in
+${source}, or upstream at
+\`github.com/voxgig/sdkgen/project/.sdk/src/cmp/${fact(target, 'origin')}/\`.
 `))
 
   File({ name: 'go.mod' }, () => Content(`module ${mcpModule}
 
 go ${goVersion(model, target.name, '1.25.0')}
 
-require ${sdkModule} v0.0.0
+require ${sdkModule} v${packageVersion(model, sdk.name)}
 require github.com/modelcontextprotocol/go-sdk ${MCP_GO_SDK_VERSION}
 
+require github.com/google/jsonschema-go v0.4.3
+
 require (
-	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	golang.org/x/oauth2 v0.35.0 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 )
-
-replace ${sdkModule} => ../go
 `))
 
   File({ name: 'go.sum' }, () => Content(MCP_GO_SDK_GOSUM))
 
-  File({ name: 'Makefile' }, () => Content(`# ${model.name}-mcp build. GENERATED by @voxgig/sdkgen go-mcp target.
+  File({ name: 'Makefile' }, () => Content(`# ${model.name}-mcp build. GENERATED by @voxgig/sdkgen ${target.name} target.
 BINARY := ${model.name}-mcp
 DIST := dist
 GOOS := $(shell go env GOOS)
@@ -330,13 +577,19 @@ EXT := $(if $(filter windows,$(GOOS)),.exe,)
 
 .PHONY: build build-all clean
 
+# go.mod requires the Go SDK at its release tag. A local build reads the SDK
+# checkout instead, through a workspace file that git ignores.
+go.work:
+\tgo work init .
+\tgo work edit -replace ${sdkModule}=${sdk.path}
+
 # Native build for the current machine -> dist/<os>-<arch>/${model.name}-mcp.
-build:
+build: go.work
 \tgo build -o $(DIST)/$(GOOS)-$(GOARCH)/$(BINARY)$(EXT) .
 
 # Cross-compiled release binaries: three desktop OSes x amd64/arm64, each named
 # ${model.name}-mcp (+ .exe on windows) inside its own dist/<os>-<arch>/ folder.
-build-all: clean
+build-all: clean go.work
 \tGOOS=linux   GOARCH=amd64 go build -o $(DIST)/linux-amd64/$(BINARY) .
 \tGOOS=linux   GOARCH=arm64 go build -o $(DIST)/linux-arm64/$(BINARY) .
 \tGOOS=darwin  GOARCH=amd64 go build -o $(DIST)/darwin-amd64/$(BINARY) .
@@ -345,7 +598,7 @@ build-all: clean
 \tGOOS=windows GOARCH=arm64 go build -o $(DIST)/windows-arm64/$(BINARY).exe .
 
 clean:
-\trm -rf $(DIST) $(BINARY) go-mcp
+\trm -rf $(DIST) $(BINARY) ${built}
 `))
 
   File({ name: 'main.go' }, () => {
@@ -355,12 +608,14 @@ clean:
         replace: {
           ...props.ctx$.stdrep,
           GOMODULE: sdkModule,
-          APIKEYENVVAR: String(model.name).toUpperCase().replace(/[^A-Z0-9]/g, '_') + '_APIKEY',
-          BASEENVVAR: String(model.name).toUpperCase().replace(/[^A-Z0-9]/g, '_') + '_BASE',
+          BASEENVVAR: env.base,
+          '/[ \\t]*\\/\\/ #Options\\n/': () => Content(readOptions(model)),
         },
       },
       () => {
         Slot({ name: 'serverName' }, () => Content(slugLower))
+        // The version the deploy tags this port with.
+        Slot({ name: 'serverVersion' }, () => Content(packageVersion(model, target.name)))
       },
     )
   })
@@ -375,17 +630,33 @@ clean:
         },
       },
       () => {
-        Slot({ name: 'entityHelp' }, () => Content(entityHelp))
-        Slot({ name: 'toolPrefixList' }, () => Content(`${slugLower}_list`))
-        Slot({ name: 'toolPrefixLoad' }, () => Content(`${slugLower}_load`))
+        Slot({ name: 'toolArgs' }, () => Content(tools.map((tool) => {
+          const spec = specOf(tool, paging)
+          const json = spec.key + (spec.optional ? ',omitempty' : '')
+          return `// ${spec.type} is what an agent sends to ${tool.name}.
+type ${spec.type} struct {
+	Entity string         \`json:"entity" jsonschema:"${tagText('one of: ' + entityNames(tool).join(' | '))}"\`
+	${spec.field.padEnd(6)} map[string]any \`json:"${json}" jsonschema:"${tagText(spec.help)}"\`
+}`
+        }).join('\n\n')))
+        Slot({ name: 'toolRegistrations' }, () => Content(tools.map((tool) => {
+          const spec = specOf(tool, paging)
+          return `	mcp.AddTool(server, &mcp.Tool{
+		Name:        ${JSON.stringify(tool.name)},
+		Description: ${JSON.stringify(spec.verb + ' ' + model.Name + '. Args: entity, ' + spec.key + ' (' + spec.help + '). Returns ' + spec.returns + ' as JSON.')},
+		Annotations: &mcp.ToolAnnotations{${spec.annotations}},
+		InputSchema: entitySchema[${spec.type}](${entityNames(tool).map((name) => JSON.stringify(name)).join(', ')}),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args ${spec.type}) (*mcp.CallToolResult, any, error) {
+		return runOp(ctx, client, ${JSON.stringify(tool.op)}, args.Entity, args.${spec.field})
+	})`
+        }).join('\n')))
         Slot({ name: 'entityCases' }, () => {
+          const cases: string[] = []
           each(entityMap, (entity: ModelEntity) => {
-            const lower = entity.name.toLowerCase()
-            const pascal = (entity as any).Name
-            Content(`\tcase "${lower}":
-\t\treturn client.${pascal}(nil), nil
-`)
+            cases.push(`\tcase "${entity.name.toLowerCase()}":
+\t\treturn client.${(entity as any).Name}(nil), nil`)
           })
+          Content(cases.join('\n'))
         })
       },
     )

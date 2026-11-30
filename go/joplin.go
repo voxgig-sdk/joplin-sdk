@@ -1,3 +1,4 @@
+// Package voxgigjoplinsdk: Unofficial generated Go SDK for the Joplin Data public API. Not affiliated with or endorsed by the upstream API provider.
 package voxgigjoplinsdk
 
 import (
@@ -13,7 +14,12 @@ type Context = core.Context
 type Utility = core.Utility
 type Feature = core.Feature
 type Entity = core.Entity
-type JoplinEntity = core.JoplinEntity
+type JoplinEntityBase = core.JoplinEntityBase
+
+// Deprecated: use JoplinEntityBase.
+type JoplinEntity = core.JoplinEntityBase
+
+type StreamItem = core.StreamItem
 type FetcherFunc = core.FetcherFunc
 type Spec = core.Spec
 type Result = core.Result
@@ -47,19 +53,22 @@ func init() {
 	core.NewRetryFeatureFunc = func() core.Feature {
 		return feature.NewRetryFeature()
 	}
+	core.NewStationFeatureFunc = func() core.Feature {
+		return feature.NewStationFeature()
+	}
 	core.NewTestFeatureFunc = func() core.Feature {
 		return feature.NewTestFeature()
 	}
 	core.NewTimeoutFeatureFunc = func() core.Feature {
 		return feature.NewTimeoutFeature()
 	}
-	core.NewFolderEntityFunc = func(client *core.JoplinSDK, entopts map[string]any) core.JoplinEntity {
+	core.NewFolderEntityFunc = func(client *core.JoplinSDK, entopts map[string]any) core.JoplinEntityBase {
 		return entity.NewFolderEntity(client, entopts)
 	}
-	core.NewNoteEntityFunc = func(client *core.JoplinSDK, entopts map[string]any) core.JoplinEntity {
+	core.NewNoteEntityFunc = func(client *core.JoplinSDK, entopts map[string]any) core.JoplinEntityBase {
 		return entity.NewNoteEntity(client, entopts)
 	}
-	core.NewTagEntityFunc = func(client *core.JoplinSDK, entopts map[string]any) core.JoplinEntity {
+	core.NewTagEntityFunc = func(client *core.JoplinSDK, entopts map[string]any) core.JoplinEntityBase {
 		return entity.NewTagEntity(client, entopts)
 	}
 }
@@ -79,8 +88,8 @@ var SharedConfig = core.SharedConfig
 // so these aliases let callers write `sdk.New()` / `sdk.Test()`
 // instead of `sdk.NewJoplinSDK(nil)` / `sdk.TestSDK(nil, nil)`
 // for the common no-options case.
-func New() *JoplinSDK  { return NewJoplinSDK(nil) }
-func Test() *JoplinSDK { return TestSDK(nil, nil) }
+func New() (*JoplinSDK, error) { return NewJoplinSDK(nil) }
+func Test() *JoplinSDK          { return TestSDK(nil, nil) }
 var NewBaseFeature = feature.NewBaseFeature
 var NewDebugFeature = feature.NewDebugFeature
 var NewIdempotencyFeature = feature.NewIdempotencyFeature
@@ -88,5 +97,6 @@ var NewMetricsFeature = feature.NewMetricsFeature
 var NewPagingFeature = feature.NewPagingFeature
 var NewRatelimitFeature = feature.NewRatelimitFeature
 var NewRetryFeature = feature.NewRetryFeature
+var NewStationFeature = feature.NewStationFeature
 var NewTestFeature = feature.NewTestFeature
 var NewTimeoutFeature = feature.NewTimeoutFeature

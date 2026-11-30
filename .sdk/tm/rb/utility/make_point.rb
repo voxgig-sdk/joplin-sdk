@@ -2,7 +2,20 @@
 require_relative 'struct/voxgig_struct'
 require_relative '../core/helpers'
 require_relative '../core/error'
+require_relative 'param'
+require_relative 'prepare_method'
 module JoplinUtilities
+  # The path parameters of a point that neither the call nor the entity gives
+  # a value for, looked up as prepare_params looks them up.
+  def self.unfilled_params(ctx, point)
+    parts = JoplinStruct.getprop(point, "parts")
+    return [] unless parts.is_a?(Array)
+    parts.each_with_object([]) do |part, missing|
+      found = part.to_s.match(/\A\{([^{}\/]+)\}\z/)
+      missing << found[1] if found && param_value(ctx, point, found[1]).nil?
+    end
+  end
+
   MakePoint = ->(ctx) {
     if ctx.out["point"]
       preset = ctx.out["point"]
@@ -17,8 +30,8 @@ module JoplinUtilities
     op = ctx.op
     options = ctx.options
 
-    allow_op = VoxgigStruct.getpath(options, "allow.op") || ""
-    unless allow_op.include?(op.name)
+    allow_op = JoplinStruct.getpath(options, "allow.op")
+    unless JoplinUtilities.allowed(allow_op, op.name)
       return nil, ctx.make_error("point_op_allow",
         "Operation \"#{op.name}\" not allowed by SDK option allow.op value: \"#{allow_op}\"")
     end
@@ -28,24 +41,28 @@ module JoplinUtilities
         "Operation \"#{op.name}\" has no endpoint definitions.")
     end
 
-    if op.points.length == 1
+    reqselector = op.input == "data" ? ctx.reqdata : ctx.reqmatch
+    selector = op.input == "data" ? ctx.data : ctx.match
+
+    # A lone point still needs the call's action to agree with its own; the
+    # selection below refuses a mismatch either way.
+    if op.points.length == 1 &&
+        JoplinStruct.getprop(reqselector, "$action") ==
+          JoplinStruct.getprop(JoplinStruct.getprop(op.points[0], "select"), "$action")
       ctx.point = op.points[0]
     else
-      reqselector = op.input == "data" ? ctx.reqdata : ctx.reqmatch
-      selector = op.input == "data" ? ctx.data : ctx.match
-
       point = nil
       matched = false
       op.points.each do |p|
-        select_def = JoplinHelpers.to_map(VoxgigStruct.getprop(p, "select"))
+        select_def = JoplinHelpers.to_map(JoplinStruct.getprop(p, "select"))
         found = true
 
         if selector && select_def
-          exist = VoxgigStruct.getprop(select_def, "exist")
+          exist = JoplinStruct.getprop(select_def, "exist")
           if exist.is_a?(Array)
             exist.each do |ek|
-              rv = VoxgigStruct.getprop(reqselector, ek.to_s)
-              sv = VoxgigStruct.getprop(selector, ek.to_s)
+              rv = JoplinStruct.getprop(reqselector, ek.to_s)
+              sv = JoplinStruct.getprop(selector, ek.to_s)
               if rv.nil? && sv.nil?
                 found = false
                 break
@@ -55,8 +72,8 @@ module JoplinUtilities
         end
 
         if found
-          req_action = VoxgigStruct.getprop(reqselector, "$action")
-          select_action = VoxgigStruct.getprop(select_def, "$action")
+          req_action = JoplinStruct.getprop(reqselector, "$action")
+          select_action = JoplinStruct.getprop(select_def, "$action")
           found = false if req_action != select_action
         end
 
@@ -76,41 +93,82 @@ module JoplinUtilities
         # pick. Refuse it BEFORE choosing a fallback: the guard below
         # compares the chosen point's $action and would wave the request
         # through whenever the fallback lands on the action point itself.
-        req_action = reqselector ? VoxgigStruct.getprop(reqselector, "$action") : nil
+        req_action = reqselector ? JoplinStruct.getprop(reqselector, "$action") : nil
         if req_action
-          return nil, ctx.make_error("point_action_invalid",
-            "Operation \"#{op.name}\" action \"#{VoxgigStruct.stringify(req_action)}\" is not valid.")
+          acting = op.points.select { |cand|
+            req_action == JoplinStruct.getprop(JoplinStruct.getprop(cand, "select"), "$action")
+          }
+          if acting.empty?
+            return nil, ctx.make_error("point_action_invalid",
+              "Operation \"#{op.name}\" action \"#{JoplinStruct.stringify(req_action)}\" is not valid.")
+          end
+          missing = []
+          acting.each do |cand|
+            exist = JoplinStruct.getprop(JoplinStruct.getprop(cand, "select"), "exist")
+            (exist.is_a?(Array) ? exist : []).each do |ek|
+              key = ek.to_s
+              next unless JoplinStruct.getprop(reqselector, key).nil? &&
+                JoplinStruct.getprop(selector, key).nil?
+              missing << key unless missing.include?(key)
+            end
+          end
+          return nil, ctx.make_error("point_no_match",
+            "Operation \"#{op.name}\" action \"#{JoplinStruct.stringify(req_action)}\" has no " \
+            "endpoint whose required fields are all given (missing: #{missing.join(', ')}).")
         end
 
         # A terminal parameter marks a record route (/boards/{id}); a
         # cross-reference ends in the relationship's name
         # (/posts/{id}/author). Failing that, the shallower path wins.
         parts_len = ->(p) {
-          parts = VoxgigStruct.getprop(p, "parts")
+          parts = JoplinStruct.getprop(p, "parts")
           parts.is_a?(Array) ? parts.length : 0
         }
         terminal_param = ->(p) {
-          parts = VoxgigStruct.getprop(p, "parts")
+          parts = JoplinStruct.getprop(p, "parts")
           parts.is_a?(Array) && parts.length > 0 && parts[-1].to_s.start_with?("{")
         }
-        point = op.points[0]
-        op.points.each do |p|
-          if terminal_param.call(p) != terminal_param.call(point)
-            point = p if terminal_param.call(p)
-          elsif parts_len.call(p) < parts_len.call(point)
-            point = p
+        own_point = ->(points) {
+          best = points[0]
+          points.each do |p|
+            if terminal_param.call(p) != terminal_param.call(best)
+              best = p if terminal_param.call(p)
+            elsif parts_len.call(p) < parts_len.call(best)
+              best = p
+            end
           end
+          best
+        }
+
+        # A call without an action falls back to a point without one, as
+        # generation does, and only to a route the call can fill.
+        plain = op.points.select { |p|
+          JoplinStruct.getprop(JoplinHelpers.to_map(JoplinStruct.getprop(p, "select")), "$action").nil?
+        }
+        if plain.empty?
+          return nil, ctx.make_error("point_action_required",
+            "Operation \"#{op.name}\" has only action endpoints; pass $action to choose one.")
         end
+
+        fillable = plain.select { |p| JoplinUtilities.unfilled_params(ctx, p).empty? }
+
+        if fillable.empty?
+          missing = JoplinUtilities.unfilled_params(ctx, own_point.call(plain)).join(", ")
+          return nil, ctx.make_error("point_no_match",
+            "Operation \"#{op.name}\" has no endpoint whose path parameters are all given (missing: #{missing}).")
+        end
+
+        point = own_point.call(fillable)
       end
 
       if reqselector
-        req_action = VoxgigStruct.getprop(reqselector, "$action")
+        req_action = JoplinStruct.getprop(reqselector, "$action")
         if req_action && point
-          point_select = JoplinHelpers.to_map(VoxgigStruct.getprop(point, "select"))
-          point_action = VoxgigStruct.getprop(point_select, "$action")
+          point_select = JoplinHelpers.to_map(JoplinStruct.getprop(point, "select"))
+          point_action = JoplinStruct.getprop(point_select, "$action")
           if req_action != point_action
             return nil, ctx.make_error("point_action_invalid",
-              "Operation \"#{op.name}\" action \"#{VoxgigStruct.stringify(req_action)}\" is not valid.")
+              "Operation \"#{op.name}\" action \"#{JoplinStruct.stringify(req_action)}\" is not valid.")
           end
         end
       end

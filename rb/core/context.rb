@@ -10,15 +10,22 @@ require_relative 'error'
 require_relative 'helpers'
 
 class JoplinContext
+  # Every context of a client shares its root's operation cache. CRuby's GVL
+  # makes each Hash operation atomic; a Ruby without one needs this lock.
+  OPMAP_LOCK = Mutex.new
+
   attr_accessor :id, :out, :client, :utility, :ctrl, :meta, :config,
-                :entopts, :options, :entity, :shared, :opmap,
+                :entopts, :options, :cleancfg, :entity, :shared, :opmap,
                 :data, :reqdata, :match, :reqmatch, :point,
-                :spec, :result, :response, :op
+                :spec, :result, :response, :op, :unexpected_fired
 
   def initialize(ctxmap = {}, basectx = nil)
     ctxmap ||= {}
     @id = "C#{rand(10000000..99999999)}"
     @out = {}
+    # Set by make_error as it fires PreUnexpected, which fires once per
+    # operation.
+    @unexpected_fired = false
 
     @client = JoplinHelpers.get_ctx_prop(ctxmap, "client") || basectx&.client
     @utility = JoplinHelpers.get_ctx_prop(ctxmap, "utility") || basectx&.utility
@@ -30,6 +37,8 @@ class JoplinContext
       @ctrl.explain = ctrl_raw["explain"] if ctrl_raw["explain"].is_a?(Hash)
       @ctrl.actor = ctrl_raw["actor"] if ctrl_raw.key?("actor")
       @ctrl.paging = ctrl_raw["paging"] if ctrl_raw["paging"].is_a?(Hash)
+      @ctrl.signal = ctrl_raw["signal"] if ctrl_raw.key?("signal")
+      @ctrl.accept = ctrl_raw["accept"] if ctrl_raw["accept"].is_a?(String)
     elsif basectx&.ctrl && JoplinHelpers.get_ctx_prop(ctxmap, "opname").nil?
       @ctrl = basectx.ctrl
     end
@@ -45,6 +54,9 @@ class JoplinContext
 
     o = JoplinHelpers.get_ctx_prop(ctxmap, "options")
     @options = o.is_a?(Hash) ? o : basectx&.options
+
+    # The clean registry, beside the options rather than in them.
+    @cleancfg = JoplinHelpers.get_ctx_prop(ctxmap, "cleancfg") || basectx&.cleancfg
 
     e = JoplinHelpers.get_ctx_prop(ctxmap, "entity")
     @entity = e || basectx&.entity
@@ -83,16 +95,17 @@ class JoplinContext
     # served to every subsequent entity's call.
     entname = @entity&.respond_to?(:get_name) ? @entity.get_name : "_"
     cache_key = "#{entname}:#{opname}"
-    return @opmap[cache_key] if @opmap[cache_key]
+    cached = OPMAP_LOCK.synchronize { @opmap[cache_key] }
+    return cached if cached
     return JoplinOperation.new({}) if opname.empty?
 
-    opcfg = VoxgigStruct.getpath(@config, "entity.#{entname}.op.#{opname}")
+    opcfg = JoplinStruct.getpath(@config, "entity.#{entname}.op.#{opname}")
 
-    input = (opname == "update" || opname == "create") ? "data" : "match"
+    input = (opname == "update" || opname == "create" || opname == "patch") ? "data" : "match"
 
     points = []
     if opcfg.is_a?(Hash)
-      t = VoxgigStruct.getprop(opcfg, "points")
+      t = JoplinStruct.getprop(opcfg, "points")
       points = t if t.is_a?(Array)
     end
 
@@ -102,11 +115,39 @@ class JoplinContext
       "input" => input,
       "points" => points,
     })
-    @opmap[cache_key] = op
-    op
+    # Racing requests get the Operation stored first.
+    OPMAP_LOCK.synchronize { @opmap[cache_key] ||= op }
   end
 
   def make_error(code, msg)
-    JoplinError.new(code, msg, self)
+    JoplinError.new(msg, code: code, ctx: self)
+  end
+
+  # The serialised context leaves the pipeline (a logger, an error dump), so
+  # it is cleaned; the live fields stay raw for the pipeline's own use.
+  def to_h
+    record = {
+      "id" => @id,
+      "op" => @op,
+      "spec" => @spec,
+      "entity" => @entity,
+      "result" => @result,
+      "response" => @response,
+      "meta" => @meta,
+    }
+    clean = @utility.respond_to?(:clean) ? @utility.clean : nil
+    clean.respond_to?(:call) ? clean.call(self, record) : record
+  end
+
+  def to_json(*args)
+    to_h.to_json(*args)
+  end
+
+  def to_s
+    "Context " + JoplinStruct.jsonify(to_h)
+  end
+
+  def inspect
+    to_s
   end
 end

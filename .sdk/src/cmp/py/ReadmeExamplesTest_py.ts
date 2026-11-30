@@ -1,5 +1,5 @@
 
-import { cmp, each, File, Content } from '@voxgig/sdkgen'
+import { cmp, each, File, Content, fact } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -10,6 +10,13 @@ import {
 
 const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
   const { target, ctx$: { model } } = props
+  // The root README where the run writes one beside this target, and the
+  // target's own documents where it writes them.
+  const link = fact(target, 'link').readme
+  const own = fact(target, 'phase').readme
+  if ('' === link && !own) {
+    return
+  }
 
   const Name = model.const.Name
   const sdkModule = Name.toLowerCase() + '_sdk'
@@ -25,6 +32,13 @@ const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
     : '{\n' + entities
       .map((e: any) => `    "${nom(e, 'Name')}": "${e.name}",`)
       .join('\n') + '\n}'
+
+  // The declared identity field of each entity that names one other than
+  // `id`, by fixture key: the mock keys a record by it, so the seed does too.
+  const idFieldsLiteral = '{' + entities
+    .filter((e: any) => 'string' === typeof e.id?.field && '' !== e.id.field && 'id' !== e.id.field)
+    .map((e: any) => `${JSON.stringify(e.name)}: ${JSON.stringify(e.id.field)}`)
+    .join(', ') + '}'
 
   File({ name: 'test_readme_examples.' + target.ext }, () => {
     Content(`# ${Name} SDK — documentation python-examples COMPLETENESS gate.
@@ -86,7 +100,7 @@ import pytest
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _PY_ROOT = os.path.dirname(_TEST_DIR)                       # the py/ package root
-_README = os.path.abspath(os.path.join(_PY_ROOT, "..", "README.md"))  # repo root
+_README = ${'' === link ? 'None' : `os.path.abspath(os.path.join(_PY_ROOT, ${link.split('/').map((seg: string) => JSON.stringify(seg)).join(', ')}))`}  # repo root
 _REFERENCE = os.path.join(_PY_ROOT, "REFERENCE.md")        # per-language reference
 _LOCAL_README = os.path.join(_PY_ROOT, "README.md")        # per-language README
 
@@ -106,16 +120,19 @@ _CLIENT_VARS = ("client", "sdk")
 # The API's capitalised semantic entities -> lowercase fixture key.
 _ENTITIES = ${entitiesLiteral}
 
+# Fixture key -> the entity's declared identity field, where it is not "id".
+_ID_FIELDS = ${idFieldsLiteral}
+
 # The three documents held to the gate, tagged by human label.
 _DOCS = (
-    ("root README", _README),
-    ("py README.md", _LOCAL_README),
+${'' === link ? '' : `    ("root README", _README),
+`}${own ? `    ("py README.md", _LOCAL_README),
     ("py REFERENCE.md", _REFERENCE),
-)
+` : ''})
 
 
 def _read_doc(path, label):
-    if not os.path.exists(path):
+    if path is None or not os.path.exists(path):
         pytest.skip(label + " not found: " + path)
     with open(path, "r", encoding="utf-8") as fh:
         return fh.read()
@@ -154,11 +171,11 @@ def _local_readme_blocks():
 # Presence + COMPILE (syntax) gate
 # ----------------------------------------------------------------------------
 
-def test_readme_has_python_blocks():
+${'' === link ? '' : `def test_readme_has_python_blocks():
     assert len(_python_blocks()) > 0, "expected at least one python block in the root README"
 
 
-def test_reference_has_python_blocks():
+`}def test_reference_has_python_blocks():
     assert len(_reference_blocks()) > 0, "expected at least one python block in py/REFERENCE.md"
 
 
@@ -181,11 +198,11 @@ def _assert_blocks_compile(blocks, label):
             )
 
 
-def test_readme_python_blocks_compile():
+${'' === link ? '' : `def test_readme_python_blocks_compile():
     _assert_blocks_compile(_python_blocks(), "root README")
 
 
-def test_reference_python_blocks_compile():
+`}def test_reference_python_blocks_compile():
     _assert_blocks_compile(_reference_blocks(), "py REFERENCE.md")
 
 
@@ -205,7 +222,7 @@ def _mypy_available():
         return False
 
 
-def test_readme_python_blocks_typecheck():
+${'' === link ? '' : `def test_readme_python_blocks_typecheck():
     # Type gate: concatenate the blocks and run mypy over them. Only fails on
     # errors mypy attributes to our snippet file; environmental import noise is
     # inconclusive (skipped). When mypy is unavailable the execute gate below
@@ -224,6 +241,8 @@ def test_readme_python_blocks_typecheck():
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         # Resolve "from _SDK_MODULE import _SDK_CLASS" against the package root.
         env["MYPYPATH"] = _PY_ROOT + os.pathsep + env.get("MYPYPATH", "")
+        # The child writes UTF-8 and the capture reads it, whatever the locale.
+        env["PYTHONIOENCODING"] = "utf-8"
 
         proc = subprocess.run(
             [
@@ -238,6 +257,7 @@ def test_readme_python_blocks_typecheck():
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
 
         base = os.path.basename(snippet_path)
@@ -258,15 +278,14 @@ def test_readme_python_blocks_typecheck():
             )
 
 
-# ----------------------------------------------------------------------------
+`}# ----------------------------------------------------------------------------
 # Classification: runnable / illustration / compiled-nonrunnable
 # ----------------------------------------------------------------------------
 
 def _uses_var(block, var):
-    # True if the block reads an attribute off the whole-word variable "var"
-    # (i.e. contains "var." with a non-identifier char, or nothing, before it).
-    # This distinguishes a client-driving "sdk." from the "_sdk." tail of an
-    # import module name.
+    # True if the block reads an attribute off the variable "var", not off a
+    # name that ends in it: "_sdk." in a module name, "-client." in a package
+    # name or a host, ".client." on another object.
     needle = var + "."
     start = 0
     while True:
@@ -276,7 +295,7 @@ def _uses_var(block, var):
         ok_before = True
         if j > 0:
             ch = block[j - 1]
-            if ch.isalnum() or ch == "_":
+            if ch.isalnum() or ch in "_-./\\"'":
                 ok_before = False
         if ok_before:
             return True
@@ -375,7 +394,10 @@ def _seed_literal(block):
     seeded = {}
     for cap, key in _ENTITIES.items():
         if ("." + cap + "(") in block:
-            seeded[key] = {"test01": {"id": "test01"}}
+            record = {"id": "test01"}
+            if key in _ID_FIELDS:
+                record[_ID_FIELDS[key]] = "test01"
+            seeded[key] = {"test01": record}
     return {"entity": seeded}
 
 
@@ -483,6 +505,8 @@ def _run_batch(items, label):
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = _PY_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    # The child writes UTF-8 and the capture reads it, whatever the locale.
+    env["PYTHONIOENCODING"] = "utf-8"
 
     # A FILE, not "python -c". The driver embeds every runnable snippet's
     # source, and a large SDK documents hundreds of them: passing that on the
@@ -495,7 +519,7 @@ def _run_batch(items, label):
             fh.write(driver)
         proc = subprocess.run(
             [sys.executable, driver_path],
-            cwd=_PY_ROOT, env=env, capture_output=True, text=True,
+            cwd=_PY_ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
         )
         return (proc.stdout or "") + (proc.stderr or "")
 
@@ -545,6 +569,7 @@ def _run_source(source, label, index):
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = _PY_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONIOENCODING"] = "utf-8"
 
     proc = subprocess.run(
         [sys.executable, "-c", source],
@@ -552,6 +577,7 @@ def _run_source(source, label, index):
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if proc.returncode == 0:
         return None
@@ -661,14 +687,14 @@ def _completeness_gate(label, blocks):
     }
 
 
-def test_readme_completeness_gate():
+${'' === link ? '' : `def test_readme_completeness_gate():
     stats = _completeness_gate("root README", _python_blocks())
     assert stats["executed"] > 0, (
         "expected at least one runnable python block in the root README to execute"
     )
 
 
-def test_local_readme_completeness_gate():
+`}def test_local_readme_completeness_gate():
     stats = _completeness_gate("py README.md", _local_readme_blocks())
     assert stats["executed"] > 0, (
         "expected at least one runnable python block in py/README.md to execute"

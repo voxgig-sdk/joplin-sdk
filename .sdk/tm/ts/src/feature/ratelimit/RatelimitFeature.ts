@@ -34,34 +34,30 @@ class RatelimitFeature extends BaseFeature {
     const inner = utility.fetcher
 
     utility.fetcher = async function (ctx2: any, url: string, fetchdef: any) {
-      await self._acquire(ctx2)
+      await self._acquire(ctx2, fetchdef?.signal)
       return inner(ctx2, url, fetchdef)
     }
   }
 
 
-  async _acquire(this: any, ctx: any): Promise<void> {
+  async _acquire(this: any, ctx: any, signal?: any): Promise<void> {
     const rate = this._options.rate || 5
     const burst = null == this._options.burst ? rate : this._options.burst
 
-    // Refill according to elapsed time.
+    // Refill, then reserve this call's token before any wait: a negative
+    // count is the calls already queued, so overlapping calls pace in turn.
     const now = this._now()
     const elapsed = now - this._last
     this._last = now
-    this._tokens = Math.min(burst, this._tokens + (elapsed / 1000) * rate)
+    this._tokens = Math.min(burst, this._tokens + (elapsed / 1000) * rate) - 1
 
-    if (this._tokens >= 1) {
-      this._tokens -= 1
+    if (this._tokens >= 0) {
       return
     }
 
-    // Not enough tokens: wait for one to accrue, then consume it.
-    const needed = 1 - this._tokens
-    const waitMs = Math.ceil((needed / rate) * 1000)
+    const waitMs = Math.ceil((-this._tokens / rate) * 1000)
     this._track(ctx, waitMs)
-    await this._sleep(waitMs)
-    this._last = this._now()
-    this._tokens = 0
+    await this._sleep(waitMs, signal)
   }
 
 
@@ -74,15 +70,17 @@ class RatelimitFeature extends BaseFeature {
   }
 
 
-  _sleep(this: any, ms: number): Promise<void> {
+  _sleep(this: any, ms: number, signal?: any): Promise<void> {
     if (null == ms || 0 >= ms) {
       return Promise.resolve()
     }
     const sleep = this._options.sleep
     if ('function' === typeof sleep) {
-      return Promise.resolve(sleep(ms))
+      return this._untilAbort(Promise.resolve(sleep(ms)), signal)
     }
-    return new Promise((r) => setTimeout(r, ms))
+    let timer: any
+    return this._untilAbort(new Promise((r) => { timer = setTimeout(r, ms) }), signal,
+      () => clearTimeout(timer))
   }
 
 

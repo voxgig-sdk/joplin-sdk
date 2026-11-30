@@ -16,6 +16,26 @@ import (
 	vs "github.com/voxgig-sdk/joplin-sdk/go/utility/struct"
 )
 
+// main.kit.test.live.strict is true (the default is true): a live
+// request that fails, or a live test missing an input it needs,
+// fails the test.
+// An account with no record for a test to read skips it either way.
+const noteEntityLiveStrict = true
+
+
+type noteFailHook struct {
+	sdk.BaseFeature
+	unexpected int
+}
+
+func (f *noteFailHook) PreSpec(ctx *sdk.Context) {
+	panic("note hook failed")
+}
+
+func (f *noteFailHook) PreUnexpected(ctx *sdk.Context) {
+	f.unexpected++
+}
+
 func TestNoteEntity(t *testing.T) {
 	t.Run("instance", func(t *testing.T) {
 		testsdk := sdk.TestSDK(nil, nil)
@@ -25,7 +45,7 @@ func TestNoteEntity(t *testing.T) {
 		}
 	})
 
-	// Feature #4: the entity Stream(action, ...) method runs the op pipeline and
+	// The entity Stream(action, ...) method runs the op pipeline and
 	// returns a channel over result items. With the streaming feature active it
 	// yields the feature's incremental output; otherwise it falls back to the
 	// materialised list so Stream always yields.
@@ -43,8 +63,11 @@ func TestNoteEntity(t *testing.T) {
 		// Fallback: streaming inactive -> yields the materialised list items.
 		base := sdk.TestSDK(seed, nil)
 		var seen []any
-		for item := range base.Note(nil).Stream("list", nil, nil) {
-			seen = append(seen, item)
+		for si := range base.Note(nil).Stream("list", nil, nil) {
+			if si.Err != nil {
+				t.Fatalf("stream failed: %v", si.Err)
+			}
+			seen = append(seen, si.Item)
 		}
 		if len(seen) != 3 {
 			t.Fatalf("expected 3 streamed items, got %d", len(seen))
@@ -60,11 +83,14 @@ func TestNoteEntity(t *testing.T) {
 				"feature": map[string]any{"streaming": map[string]any{"active": true}},
 			})
 			var got []any
-			for item := range streamSdk.Note(nil).Stream("list", nil, nil) {
-				if sub, ok := item.([]any); ok {
+			for si := range streamSdk.Note(nil).Stream("list", nil, nil) {
+				if si.Err != nil {
+					t.Fatalf("stream failed: %v", si.Err)
+				}
+				if sub, ok := si.Item.([]any); ok {
 					got = append(got, sub...)
 				} else {
-					got = append(got, item)
+					got = append(got, si.Item)
 				}
 			}
 			if len(got) != 3 {
@@ -73,7 +99,91 @@ func TestNoteEntity(t *testing.T) {
 		}
 	})
 
-	t.Run("basic", func(t *testing.T) {
+	t.Run("stream-error", func(t *testing.T) {
+		offline := map[string]any{"net": map[string]any{"offline": true}}
+		var streamerr error
+		for si := range sdk.TestSDK(offline, nil).Note(nil).Stream("list", nil, nil) {
+			if si.Err != nil {
+				streamerr = si.Err
+			}
+		}
+		if nil == streamerr || !strings.Contains(streamerr.Error(), "offline") {
+			t.Fatalf("expected the transport failure as a stream value, got %v", streamerr)
+		}
+
+		quiet := map[string]any{"ctrl": map[string]any{"throw": false}}
+		for si := range sdk.TestSDK(offline, nil).Note(nil).Stream("list", nil, quiet) {
+			if si.Err != nil {
+				t.Fatalf("throw false: expected no error value, got %v", si.Err)
+			}
+		}
+
+		if fhHasFeature("rbac") {
+			denied := sdk.TestSDK(nil, map[string]any{
+				"feature": map[string]any{"rbac": map[string]any{"active": true, "deny": true}},
+			})
+			var denyerr error
+			for si := range denied.Note(nil).Stream("list", nil, nil) {
+				if si.Err != nil {
+					denyerr = si.Err
+				}
+			}
+			if sdkerr, ok := denyerr.(*core.JoplinError); !ok || "rbac_denied" != sdkerr.Code {
+				t.Fatalf("expected the rbac denial as a stream value, got %v", denyerr)
+			}
+		}
+	})
+
+	t.Run("stream-ctrl", func(t *testing.T) {
+		explain := map[string]any{}
+		ctrl := map[string]any{"explain": explain}
+		for range sdk.TestSDK(nil, nil).Note(nil).Stream("list", nil, map[string]any{"ctrl": ctrl}) {
+		}
+		if _, has := ctrl["stream"]; has || 1 != len(ctrl) {
+			t.Fatalf("the stream changed the caller's ctrl")
+		}
+		if 0 == len(explain) {
+			t.Fatalf("the caller's explain record was not filled")
+		}
+	})
+
+	t.Run("unexpected", func(t *testing.T) {
+		hook := &noteFailHook{
+			BaseFeature: sdk.BaseFeature{Version: "0.0.1", Name: "failhook", Active: true}}
+		client := sdk.TestSDK(nil, map[string]any{"extend": []any{hook}})
+
+		_, err := client.Note(nil).List(nil, nil)
+		if nil == err || !strings.Contains(err.Error(), "hook failed") {
+			t.Fatalf("expected the hook's failure, got %v", err)
+		}
+		if 0 == hook.unexpected {
+			t.Fatalf("PreUnexpected did not fire")
+		}
+
+		fired := hook.unexpected
+		if _, err := client.Note(nil).List(nil, map[string]any{"throw": false}); nil != err {
+			t.Fatalf("throw false: expected no error, got %v", err)
+		}
+		if fired == hook.unexpected {
+			t.Fatalf("throw false: PreUnexpected did not fire")
+		}
+	})
+
+	t.Run("validate", func(t *testing.T) {
+		if !fhHasFeature("validate") {
+			t.Skip("feature not present in this SDK: validate")
+		}
+		client := sdk.TestSDK(nil, map[string]any{
+			"feature": map[string]any{"validate": map[string]any{"active": true}},
+		})
+		_, err := client.Note(nil).List(map[string]any{"field": 1}, nil)
+		if sdkerr, ok := err.(*core.JoplinError); !ok || "validate_failed" != sdkerr.Code {
+			t.Fatalf("expected validate_failed, got %v", err)
+		}
+	})
+
+	t.Run("basic", func(tt *testing.T) {
+		var t testing.TB = tt
 		setup := noteBasicSetup(nil)
 		// Per-op sdk-test-control.json skip — basic test exercises a flow
 		// with multiple ops; skipping any op skips the whole flow.
@@ -90,14 +200,79 @@ func TestNoteEntity(t *testing.T) {
 				return
 			}
 		}
-		// The basic flow consumes synthetic IDs from the fixture. In live mode
-		// without an *_ENTID env override, those IDs hit the live API and 4xx.
-		if setup.syntheticOnly {
-			t.Skip("live entity test uses synthetic IDs from fixture — set JOPLIN_TEST_NOTE_ENTID JSON to run live")
-			return
-		}
+		if setup.live && os.Getenv("VOXGIG_GETONLY_GUARD") == "TRUE" {
+			t.Log("LIVE STEP {\"id\":\"note.create.0\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs POST /notes\"}")
+			t.Log("LIVE STEP {\"id\":\"note.update.2\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs PUT /notes/{id}\"}")
+			t.Log("LIVE STEP {\"id\":\"note.remove.4\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: needs DELETE /notes/{id}\"}")
+			t.Log("LIVE STEP {\"id\":\"note.list.5\",\"state\":\"excluded\",\"attempted\":false,\"reason\":\"GET-only live run: checks a removal this run does not make\"}")
 		client := setup.client
+		_ = client
+		if setup.live {
+			var _liveId any
+			if !setup.syntheticOnly {
+				_liveId = setup.idmap["note01"]
+			}
+			livePace()
+			liveExisting(t, noteEntityLiveStrict, setup.data, "note", "id", _liveId,
+				func() (any, error) {
+					return client.Note(nil).List(map[string]any{}, nil)
+				})
+		}
 
+		// Bootstrap entity data from existing test data (no create step in flow).
+		noteRef01DataRaw := vs.Items(core.ToMapAny(vs.GetPath(setup.data, "existing.note")))
+		var noteRef01Data map[string]any
+		if len(noteRef01DataRaw) > 0 {
+			noteRef01Data = core.ToMapAny(noteRef01DataRaw[0][1])
+		}
+		// Discard guards against Go's unused-var check when the flow's steps
+		// happen not to consume the bootstrap data (e.g. list-only flows).
+		_ = noteRef01Data
+
+		if setup.live {
+			livePace()
+		}
+		// LIST
+		noteRef01Ent := client.Note(nil)
+		noteRef01Match := map[string]any{}
+
+		noteRef01ListResult, err := noteRef01Ent.List(noteRef01Match, nil)
+		if err != nil {
+			t.Fatalf("list failed: %v", err)
+		}
+		_, noteRef01ListOk := noteRef01ListResult.([]any)
+		if !noteRef01ListOk {
+			t.Fatalf("expected list result to be an array, got %T", noteRef01ListResult)
+		}
+
+		if setup.live {
+			livePace()
+		}
+		// LOAD
+		noteRef01MatchDt0 := map[string]any{
+			"id": noteRef01Data["id"],
+		}
+		noteRef01DataDt0Loaded, err := noteRef01Ent.Load(noteRef01MatchDt0, nil)
+		if err != nil {
+			t.Fatalf("load failed: %v", err)
+		}
+		noteRef01DataDt0LoadResult := core.ToMapAny(entityData(noteRef01DataDt0Loaded))
+		if noteRef01DataDt0LoadResult == nil {
+			t.Fatal("expected load result to be a map")
+		}
+		if !liveSameId(noteRef01DataDt0LoadResult["id"], noteRef01Data["id"]) {
+			t.Fatal("expected load result id to match")
+		}
+
+		return
+		}
+
+		client := setup.client
+		_ = client
+
+		if setup.live {
+			livePace()
+		}
 		// CREATE
 		noteRef01Ent := client.Note(nil)
 		noteRef01Data := core.ToMapAny(vs.GetProp(
@@ -115,6 +290,9 @@ func TestNoteEntity(t *testing.T) {
 			t.Fatal("expected created entity to have an id")
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// LIST
 		noteRef01Match := map[string]any{}
 
@@ -132,6 +310,9 @@ func TestNoteEntity(t *testing.T) {
 			t.Fatal("expected to find created entity in list")
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// UPDATE
 		noteRef01DataUp0Up := map[string]any{
 			"id": noteRef01Data["id"],
@@ -149,13 +330,16 @@ func TestNoteEntity(t *testing.T) {
 		if noteRef01ResdataUp0 == nil {
 			t.Fatal("expected update result to be a map")
 		}
-		if noteRef01ResdataUp0["id"] != noteRef01DataUp0Up["id"] {
+		if !liveSameId(noteRef01ResdataUp0["id"], noteRef01DataUp0Up["id"]) {
 			t.Fatal("expected update result id to match")
 		}
 		if noteRef01ResdataUp0[noteRef01MarkdefUp0Name] != noteRef01MarkdefUp0Value {
 			t.Fatalf("expected %s to be updated, got %v", noteRef01MarkdefUp0Name, noteRef01ResdataUp0[noteRef01MarkdefUp0Name])
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// LOAD
 		noteRef01MatchDt0 := map[string]any{
 			"id": noteRef01Data["id"],
@@ -168,10 +352,13 @@ func TestNoteEntity(t *testing.T) {
 		if noteRef01DataDt0LoadResult == nil {
 			t.Fatal("expected load result to be a map")
 		}
-		if noteRef01DataDt0LoadResult["id"] != noteRef01Data["id"] {
+		if !liveSameId(noteRef01DataDt0LoadResult["id"], noteRef01Data["id"]) {
 			t.Fatal("expected load result id to match")
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// REMOVE
 		noteRef01MatchRm0 := map[string]any{
 			"id": noteRef01Data["id"],
@@ -181,6 +368,9 @@ func TestNoteEntity(t *testing.T) {
 			t.Fatalf("remove failed: %v", err)
 		}
 
+		if setup.live {
+			livePace()
+		}
 		// LIST
 		noteRef01MatchRt0 := map[string]any{}
 
@@ -235,9 +425,8 @@ func noteBasicSetup(extra map[string]any) *entityTestSetup {
 		},
 	)
 
-	// Detect ENTID env override before envOverride consumes it. When live
-	// mode is on without a real override, the basic test runs against synthetic
-	// IDs from the fixture and 4xx's. Surface this so the test can skip.
+	// Whether *_ENTID supplied the idmap, read before envOverride consumes it:
+	// without it, the ids a live flow binds are the fixture's synthetic ones.
 	entidEnvRaw := os.Getenv("JOPLIN_TEST_NOTE_ENTID")
 	idmapOverridden := entidEnvRaw != "" && strings.HasPrefix(strings.TrimSpace(entidEnvRaw), "{")
 
@@ -272,7 +461,7 @@ func noteBasicSetup(extra map[string]any) *entityTestSetup {
 			},
 			extraOpts,
 		})
-		client = sdk.NewJoplinSDK(core.ToMapAny(mergedOpts))
+		client = newClient(core.ToMapAny(mergedOpts))
 	}
 
 	live := env["JOPLIN_TEST_LIVE"] == "TRUE"

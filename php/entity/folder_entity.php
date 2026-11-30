@@ -14,7 +14,7 @@ class FolderEntity
     private $_client;
     private $_utility;
     private array $_entopts;
-    private array $_data;
+    private mixed $_data;
     private array $_match;
     private $_entctx;
     private bool $_deleted = false;
@@ -50,10 +50,26 @@ class FolderEntity
         return $this->_name;
     }
 
+    // What print_r shows: the record, cleaned. The client and utility this
+    // instance holds print every feature's state through their closures,
+    // credentials included.
+    public function __debugInfo(): array
+    {
+        $record = [
+            'name' => $this->_name,
+            'data' => $this->_data,
+            'match' => $this->_match,
+            'deleted' => $this->_deleted,
+        ];
+        $clean = $this->_utility->clean ?? null;
+        $cleaned = is_callable($clean) ? $clean($this->_entctx, $record) : $record;
+        return is_array($cleaned) ? $cleaned : $record;
+    }
+
     /**
-     * A `remove` marks the entity deleted. The instance KEEPS the data it
+     * A remove marks the entity deleted. The instance KEEPS the data it
      * held — a caller can still read what was removed — but it is no longer a
-     * live record. See AGENTS.md "Entity operations return ENTITIES".
+     * live record.
      *
      * The remove path below already called markDeleted(); php was the one
      * target that never declared it (cpp and swift both do), so any SDK whose
@@ -82,8 +98,9 @@ class FolderEntity
      */
     public function data_set($args): void
     {
-        if ($args) {
-            $this->_data = JoplinHelpers::to_map(Struct::clone($args)) ?? [];
+        if ($args !== null) {
+            $data = Struct::clone($args);
+            $this->_data = $data instanceof \stdClass ? (array)$data : $data;
             ($this->_utility->feature_hook)($this->_entctx, "SetData");
         }
     }
@@ -118,14 +135,12 @@ class FolderEntity
     }
 
     /**
-     * Feature #4: run `action` through the full pipeline and yield result
-     * items, so the `streaming` feature's incremental output is reachable from
-     * a generated entity (a normal op call materialises the whole result).
-     * `callopts` parameterises the call:
+     * Run `action` through the full pipeline and yield result
+     * items, so the `streaming` feature's incremental output, when that
+     * feature is active, is reachable from a generated entity (a normal op
+     * call materialises the whole result). `callopts` parameterises the call:
      *   - inbound (download): yield items/chunks (from the streaming feature
      *     when active, else the materialised items);
-     *   - outbound (upload): an iterable `body` in callopts is attached to the
-     *     request so the transport can stream the payload;
      *   - `ctrl` (pipeline control) and `signal` (cancellation) honoured.
      */
     public function stream(string $action, ?array $args = null, ?array $callopts = null): \Generator
@@ -151,14 +166,6 @@ class FolderEntity
 
         $ctx = ($utility->make_context)($ctxmap, $this->_entctx);
 
-        // Outbound: expose the caller's iterable payload so the request builder
-        // / transport can stream it as the request body.
-        $body = $callopts['body'] ?? null;
-        if ($body !== null) {
-            $ctx->reqdata['body$'] = $body;
-            $ctx->meta['stream_out'] = $body;
-        }
-
         $aborted = function () use ($signal): bool {
             if ($signal === null) {
                 return false;
@@ -172,84 +179,123 @@ class FolderEntity
             return false;
         };
 
+        // The pipeline runs as the caller iterates, so its errors leave
+        // through the same catch path as an operation's.
+        $predone = false;
+        try {
+            $failed = $this->_stream_steps($ctx);
+            if ($failed === null) {
+                $predone = true;
+                ($utility->feature_hook)($ctx, "PreDone");
+            }
+            $result = $ctx->result;
+
+            // Inbound: prefer the streaming feature's incremental generator;
+            // else fall back to the materialised items so stream always yields.
+            $streamfn = ($failed === null && $result !== null && isset($result->stream)
+                && is_callable($result->stream)) ? $result->stream : null;
+            if ($streamfn !== null) {
+                // done() does not run on this path, so its record is cleaned here.
+                ($utility->clean_explain)($ctx);
+                foreach ($streamfn() as $item) {
+                    if ($aborted()) {
+                        return;
+                    }
+                    yield $item;
+                }
+                return;
+            }
+
+            // A failed step leaves through make_error, as an operation's does.
+            $data = $failed === null
+                ? ($utility->done)($ctx)
+                : ($utility->make_error)($ctx, $failed);
+            if (is_array($data) && array_is_list($data)) {
+                $items = $data;
+            } elseif ($data === null) {
+                $items = [];
+            } else {
+                $items = [$data];
+            }
+            foreach ($items as $item) {
+                if ($aborted()) {
+                    return;
+                }
+                yield $item;
+            }
+        } catch (\Throwable $err) {
+            // What a hook throws here must not escape the cleaning below.
+            try {
+                if (!$ctx->unexpected_fired) {
+                    ($utility->feature_hook)($ctx, "PreUnexpected");
+                }
+            } catch (\Throwable $hookerr) {
+                $err = $hookerr;
+            }
+            $err = $this->_unexpected($ctx, $err);
+            if ($err !== null) {
+                throw $err;
+            }
+        } finally {
+            if (!$predone) {
+                $this->_late_done($ctx);
+            }
+        }
+    }
+
+    // The steps before PreDone, with their hooks; the first that fails
+    // hands back its error.
+    private function _stream_steps($ctx): mixed
+    {
+        $utility = $this->_utility;
+
         ($utility->feature_hook)($ctx, "PrePoint");
         [$point, $err] = ($utility->make_point)($ctx);
         $ctx->out["point"] = $point;
         if ($err) {
-            return;
+            return $err;
         }
 
         ($utility->feature_hook)($ctx, "PreSpec");
         [$spec, $err] = ($utility->make_spec)($ctx);
         $ctx->out["spec"] = $spec;
         if ($err) {
-            return;
+            return $err;
         }
 
         ($utility->feature_hook)($ctx, "PreRequest");
         [$resp, $err] = ($utility->make_request)($ctx);
         $ctx->out["request"] = $resp;
         if ($err) {
-            return;
+            return $err;
         }
 
         ($utility->feature_hook)($ctx, "PreResponse");
         [$resp2, $err] = ($utility->make_response)($ctx);
         $ctx->out["response"] = $resp2;
         if ($err) {
-            return;
+            return $err;
         }
 
         ($utility->feature_hook)($ctx, "PreResult");
         [$result, $err] = ($utility->make_result)($ctx);
         $ctx->out["result"] = $result;
         if ($err) {
-            return;
+            return $err;
         }
 
-        ($utility->feature_hook)($ctx, "PreDone");
-
-        $result = $ctx->result;
-
-        // Inbound: prefer the streaming feature's incremental generator; else
-        // fall back to the materialised items so stream always yields.
-        $streamfn = ($result !== null && isset($result->stream) && is_callable($result->stream))
-            ? $result->stream : null;
-        if ($streamfn !== null) {
-            foreach ($streamfn() as $item) {
-                if ($aborted()) {
-                    return;
-                }
-                yield $item;
-            }
-            return;
-        }
-
-        $data = ($utility->done)($ctx);
-        if (is_array($data) && array_is_list($data)) {
-            $items = $data;
-        } elseif ($data === null) {
-            $items = [];
-        } else {
-            $items = [$data];
-        }
-        foreach ($items as $item) {
-            if ($aborted()) {
-                return;
-            }
-            yield $item;
-        }
+        return null;
     }
 
     
     /**
      * Load a single Folder.
      *
-     * @param FolderLoadMatch|array|null $reqmatch Match criteria (id/query
-     *   fields) as an assoc-array; a typed FolderLoadMatch names the shape.
+     * @param FolderLoadMatch|array|null $reqmatch Match fields as an
+     *   assoc-array; a typed FolderLoadMatch names the shape.
      * @param mixed $ctrl Optional per-call control overrides.
-     * @return Folder|array The loaded Folder as an assoc-array at the
-     *   SDK boundary; throws JoplinError on failure (item-5 convention).
+     * @return FolderEntity The loaded Folder entity, whose data_get() reads
+     *   its record; throws JoplinError on failure.
      */
     public function load(?array $reqmatch = null, $ctrl = null): mixed
     {
@@ -283,8 +329,8 @@ class FolderEntity
      * @param FolderListMatch|array|null $reqmatch Match filter (any subset
      *   of Folder fields) as an assoc-array; FolderListMatch names the shape.
      * @param mixed $ctrl Optional per-call control overrides.
-     * @return Folder[]|array A list of Folder items as assoc-arrays at
-     *   the SDK boundary; throws JoplinError on failure (item-5 convention).
+     * @return FolderEntity[] The Folder entities, one per record, each read
+     *   with data_get(); throws JoplinError on failure.
      */
     public function list(?array $reqmatch = null, $ctrl = null): mixed
     {
@@ -315,8 +361,8 @@ class FolderEntity
      * @param FolderCreateData|array|null $reqdata Body data as an assoc-array;
      *   a typed FolderCreateData names the shape.
      * @param mixed $ctrl Optional per-call control overrides.
-     * @return Folder|array The created Folder as an assoc-array at the
-     *   SDK boundary; throws JoplinError on failure (item-5 convention).
+     * @return FolderEntity The created Folder entity, whose data_get() reads
+     *   its record; throws JoplinError on failure.
      */
     public function create(?array $reqdata = null, $ctrl = null): mixed
     {
@@ -347,8 +393,8 @@ class FolderEntity
      * @param FolderUpdateData|array|null $reqdata Body data as an assoc-array;
      *   a typed FolderUpdateData names the shape.
      * @param mixed $ctrl Optional per-call control overrides.
-     * @return Folder|array The updated Folder as an assoc-array at the
-     *   SDK boundary; throws JoplinError on failure (item-5 convention).
+     * @return FolderEntity The updated Folder entity, whose data_get() reads
+     *   its record; throws JoplinError on failure.
      */
     public function update(?array $reqdata = null, $ctrl = null): mixed
     {
@@ -376,14 +422,16 @@ class FolderEntity
 
 
     
+
+    
     /**
      * Remove an Folder matching the given criteria.
      *
-     * @param FolderRemoveMatch|array|null $reqmatch Match criteria (id/query
-     *   fields) as an assoc-array; FolderRemoveMatch names the shape.
+     * @param FolderRemoveMatch|array|null $reqmatch Match fields as an
+     *   assoc-array; FolderRemoveMatch names the shape.
      * @param mixed $ctrl Optional per-call control overrides.
-     * @return Folder|array The removed Folder as an assoc-array at the
-     *   SDK boundary; throws JoplinError on failure (item-5 convention).
+     * @return FolderEntity The removed Folder entity, marked as deleted; throws
+     *   JoplinError on failure.
      */
     public function remove(?array $reqmatch = null, $ctrl = null): mixed
     {
@@ -411,6 +459,59 @@ class FolderEntity
 
 
     private function _run_op($ctx, callable $post_done): mixed
+    {
+        $utility = $this->_utility;
+        $predone = false;
+
+        try {
+            return $this->_run_steps($ctx, $post_done, $predone);
+        } catch (\Throwable $err) {
+            // What a hook throws here must not escape the cleaning below.
+            try {
+                // Once per operation: make_error fires it for its own error.
+                if (!$ctx->unexpected_fired) {
+                    ($utility->feature_hook)($ctx, "PreUnexpected");                }
+            } catch (\Throwable $hookerr) {
+                $err = $hookerr;
+            }
+            $err = $this->_unexpected($ctx, $err);
+            if ($err !== null) {
+                throw $err;
+            }
+            return null;
+        } finally {
+            // A refusal, a failed step or a throw left before PreDone.
+            if (!$predone) {
+                $this->_late_done($ctx);
+            }
+        }
+    }
+
+    // PreDone on an exit that left before it. What the hook throws leaves
+    // cleaned, in place of the error already on its way out.
+    private function _late_done($ctx): void
+    {
+        try {
+            ($this->_utility->feature_hook)($ctx, "PreDone");
+        } catch (\Throwable $hookerr) {
+            $err = $this->_unexpected($ctx, $hookerr);
+            if ($err !== null) {
+                throw $err;
+            }
+        }
+    }
+
+    // A hook, fetcher or parser threw: make_error never saw it. Null when
+    // the caller switched throwing off.
+    private function _unexpected($ctx, \Throwable $err): ?\Throwable
+    {
+        $ctx->ctrl->err = $err;
+        ($this->_utility->clean_explain)($ctx);
+        $cleaned = ($this->_utility->clean)($ctx, $err);
+        return $ctx->ctrl->throw_err === false ? null : $cleaned;
+    }
+
+    private function _run_steps($ctx, callable $post_done, bool &$predone): mixed
     {
         $utility = $this->_utility;
 
@@ -449,6 +550,7 @@ class FolderEntity
             return ($utility->make_error)($ctx, $err);
         }
 
+        $predone = true;
         ($utility->feature_hook)($ctx, "PreDone");
         $post_done();
 
@@ -459,9 +561,9 @@ class FolderEntity
         // instance, and the caller reaches the record through data(). Two
         // structural exceptions: `list` resolves to the ARRAY of entity
         // instances make_result built, and a failed op with throwing disabled
-        // hands back the error payload unchanged. `remove` additionally marks
+        // hands back the error payload unchanged. A remove additionally marks
         // the entity deleted; it KEEPS its data, so a caller can still read
-        // what was removed. See AGENTS.md "Entity operations return ENTITIES".
+        // what was removed.
         $opname = $ctx->op === null ? null : $ctx->op->name;
 
         if ($ctx->result !== null && $ctx->result->ok && $opname !== 'list') {

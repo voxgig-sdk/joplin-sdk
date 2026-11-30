@@ -17,6 +17,9 @@ class JoplinContext:
     def __init__(self, ctxmap=None, basectx=None):
         self.id = "C" + str(random.randint(10000000, 99999999))
         self.out = {}
+        # Set by make_error as it fires PreUnexpected, which fires once per
+        # operation.
+        self.unexpected_fired = False
 
         if ctxmap is None:
             ctxmap = {}
@@ -51,8 +54,12 @@ class JoplinContext:
                 self.ctrl.explain = ctrl_raw["explain"]
             if ctrl_raw.get("actor") is not None:
                 self.ctrl.actor = ctrl_raw["actor"]
+            if isinstance(ctrl_raw.get("accept"), str):
+                self.ctrl.accept = ctrl_raw["accept"]
             if isinstance(ctrl_raw.get("paging"), dict):
                 self.ctrl.paging = ctrl_raw["paging"]
+            if ctrl_raw.get("signal") is not None:
+                self.ctrl.signal = ctrl_raw["signal"]
         elif (basectx is not None and basectx.ctrl is not None
               and get_ctx_prop(ctxmap, "opname") is None):
             self.ctrl = basectx.ctrl
@@ -91,6 +98,10 @@ class JoplinContext:
             self.options = basectx.options
         else:
             self.options = None
+
+        # The clean registry, beside the options rather than in them.
+        cc = get_ctx_prop(ctxmap, "cleancfg")
+        self.cleancfg = cc if cc is not None else getattr(basectx, "cleancfg", None)
 
         # Entity
         e = get_ctx_prop(ctxmap, "entity")
@@ -186,7 +197,7 @@ class JoplinContext:
         opcfg = vs.getpath(self.config, "entity." + entname + ".op." + opname)
 
         inpt = "match"
-        if opname == "update" or opname == "create":
+        if opname == "update" or opname == "create" or opname == "patch":
             inpt = "data"
 
         points = []
@@ -202,8 +213,25 @@ class JoplinContext:
             "points": points,
         })
 
-        self.opmap[cache_key] = op
-        return op
+        # Every request racing to build this Operation gets the one stored first.
+        return self.opmap.setdefault(cache_key, op)
 
     def make_error(self, code, msg):
         return JoplinError(code, msg, self)
+
+    # The serialised context leaves the pipeline (a logger, an error dump),
+    # so it is cleaned; the live fields stay raw for the pipeline's own use.
+    def to_json(self):
+        record = {
+            "id": self.id,
+            "op": self.op,
+            "spec": self.spec,
+            "result": self.result,
+            "response": self.response,
+            "meta": self.meta,
+        }
+        clean = getattr(self.utility, "clean", None) if self.utility is not None else None
+        return clean(self, record) if callable(clean) else record
+
+    def __repr__(self):
+        return self.__class__.__name__ + "(" + repr(self.to_json()) + ")"

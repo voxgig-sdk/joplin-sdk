@@ -21,12 +21,14 @@ Create a new SDK client instance.
 | --- | --- | --- |
 | `$options` | `array` | SDK configuration options. |
 | `$options["apikey"]` | `string` | API key for authentication. |
-| `$options["base"]` | `string` | Base URL for API requests. |
-| `$options["prefix"]` | `string` | URL prefix appended after base. |
-| `$options["suffix"]` | `string` | URL suffix appended after path. |
-| `$options["headers"]` | `array` | Custom headers for all requests. |
-| `$options["feature"]` | `array` | Feature configuration. |
-| `$options["system"]` | `array` | System overrides (e.g. custom fetch). |
+| `$options["base"]` | `string` | Base URL of the API server. |
+| `$options["prefix"]` | `string` | URL path prefix prepended to all requests. |
+| `$options["suffix"]` | `string` | URL path suffix appended to all requests. |
+| `$options["headers"]` | `array` | Headers sent with every request. |
+| `$options["feature"]` | `array` | Feature activation flags. |
+| `$options["extend"]` | `array` | Additional feature instances to load. |
+| `$options["system"]` | `array` | System overrides, such as a custom fetch function. |
+| `$options["tls"]` | `array` | Trust for the transport's TLS: `fingerprint`, the server certificate's SHA-256, bare or colon-paired, or `ca`, a PEM trusted as the authority. Verification stays on. |
 
 
 ### Static Methods
@@ -112,18 +114,9 @@ $folder = $client->Folder();
 
 ### Operations
 
-#### `create(array $reqdata, ?array $ctrl = null): mixed`
-
-Create a new entity with the given data. Throws on error.
-
-```php
-$result = $client->Folder()->create([
-]);
-```
-
 #### `list(?array $reqmatch = null, ?array $ctrl = null): mixed`
 
-List entities matching the given criteria (call with no argument to list all). Returns an array. Throws on error.
+List entities matching the given criteria (call with no argument to list all). Returns an array of entities, one per record, and throws on error.
 
 ```php
 $results = $client->Folder()->list();
@@ -131,29 +124,38 @@ $results = $client->Folder()->list();
 
 #### `load(array $reqmatch, ?array $ctrl = null): mixed`
 
-Load a single entity matching the given criteria. Throws on error.
+Load a single entity matching the given criteria. Returns the entity, whose record `data_get()` reads, and throws on error.
 
 ```php
 $result = $client->Folder()->load(["id" => "folder_id"]);
 ```
 
-#### `remove(array $reqmatch, ?array $ctrl = null): mixed`
+#### `create(array $reqdata, ?array $ctrl = null): mixed`
 
-Remove the entity matching the given criteria. Throws on error.
+Create a new entity with the given data. Returns the created entity and throws on error.
 
 ```php
-$result = $client->Folder()->remove(["id" => "folder_id"]);
+$result = $client->Folder()->create([
+]);
 ```
 
 #### `update(array $reqdata, ?array $ctrl = null): mixed`
 
-Update an existing entity. The data must include the entity `id`. Throws on error.
+Update an existing entity. The data must include the entity `id`. Returns the updated entity and throws on error.
 
 ```php
 $result = $client->Folder()->update([
   "id" => "folder_id",
   // Fields to update
 ]);
+```
+
+#### `remove(array $reqmatch, ?array $ctrl = null): mixed`
+
+Remove the entity matching the given criteria. Returns the entity, marked as deleted, and throws on error.
+
+```php
+$result = $client->Folder()->remove(["id" => "folder_id"]);
 ```
 
 ### Common Methods
@@ -217,18 +219,9 @@ $note = $client->Note();
 
 ### Operations
 
-#### `create(array $reqdata, ?array $ctrl = null): mixed`
-
-Create a new entity with the given data. Throws on error.
-
-```php
-$result = $client->Note()->create([
-]);
-```
-
 #### `list(?array $reqmatch = null, ?array $ctrl = null): mixed`
 
-List entities matching the given criteria (call with no argument to list all). Returns an array. Throws on error.
+List entities matching the given criteria (call with no argument to list all). Returns an array of entities, one per record, and throws on error.
 
 ```php
 $results = $client->Note()->list();
@@ -236,29 +229,38 @@ $results = $client->Note()->list();
 
 #### `load(array $reqmatch, ?array $ctrl = null): mixed`
 
-Load a single entity matching the given criteria. Throws on error.
+Load a single entity matching the given criteria. Returns the entity, whose record `data_get()` reads, and throws on error.
 
 ```php
 $result = $client->Note()->load(["id" => "note_id"]);
 ```
 
-#### `remove(array $reqmatch, ?array $ctrl = null): mixed`
+#### `create(array $reqdata, ?array $ctrl = null): mixed`
 
-Remove the entity matching the given criteria. Throws on error.
+Create a new entity with the given data. Returns the created entity and throws on error.
 
 ```php
-$result = $client->Note()->remove(["id" => "note_id"]);
+$result = $client->Note()->create([
+]);
 ```
 
 #### `update(array $reqdata, ?array $ctrl = null): mixed`
 
-Update an existing entity. The data must include the entity `id`. Throws on error.
+Update an existing entity. The data must include the entity `id`. Returns the updated entity and throws on error.
 
 ```php
 $result = $client->Note()->update([
   "id" => "note_id",
   // Fields to update
 ]);
+```
+
+#### `remove(array $reqmatch, ?array $ctrl = null): mixed`
+
+Remove the entity matching the given criteria. Returns the entity, marked as deleted, and throws on error.
+
+```php
+$result = $client->Note()->remove(["id" => "note_id"]);
 ```
 
 ### Common Methods
@@ -310,18 +312,9 @@ $tag = $client->Tag();
 
 ### Operations
 
-#### `create(array $reqdata, ?array $ctrl = null): mixed`
-
-Create a new entity with the given data. Throws on error.
-
-```php
-$result = $client->Tag()->create([
-]);
-```
-
 #### `list(?array $reqmatch = null, ?array $ctrl = null): mixed`
 
-List entities matching the given criteria (call with no argument to list all). Returns an array. Throws on error.
+List entities matching the given criteria (call with no argument to list all). Returns an array of entities, one per record, and throws on error.
 
 ```php
 $results = $client->Tag()->list();
@@ -329,29 +322,38 @@ $results = $client->Tag()->list();
 
 #### `load(array $reqmatch, ?array $ctrl = null): mixed`
 
-Load a single entity matching the given criteria. Throws on error.
+Load a single entity matching the given criteria. Returns the entity, whose record `data_get()` reads, and throws on error.
 
 ```php
 $result = $client->Tag()->load(["id" => "tag_id"]);
 ```
 
-#### `remove(array $reqmatch, ?array $ctrl = null): mixed`
+#### `create(array $reqdata, ?array $ctrl = null): mixed`
 
-Remove the entity matching the given criteria. Throws on error.
+Create a new entity with the given data. Returns the created entity and throws on error.
 
 ```php
-$result = $client->Tag()->remove(["id" => "tag_id"]);
+$result = $client->Tag()->create([
+]);
 ```
 
 #### `update(array $reqdata, ?array $ctrl = null): mixed`
 
-Update an existing entity. The data must include the entity `id`. Throws on error.
+Update an existing entity. The data must include the entity `id`. Returns the updated entity and throws on error.
 
 ```php
 $result = $client->Tag()->update([
   "id" => "tag_id",
   // Fields to update
 ]);
+```
+
+#### `remove(array $reqmatch, ?array $ctrl = null): mixed`
+
+Remove the entity matching the given criteria. Returns the entity, marked as deleted, and throws on error.
+
+```php
+$result = $client->Tag()->remove(["id" => "tag_id"]);
 ```
 
 ### Common Methods
@@ -394,6 +396,7 @@ Return the entity name.
 | `paging` | 0.0.1 | Paging |
 | `ratelimit` | 0.0.1 | Rate limiting |
 | `retry` | 0.0.1 | Retry |
+| `station` | 0.0.1 | Station control surface binding for outbound integrations |
 | `test` | 0.0.1 | Test transport |
 | `timeout` | 0.0.1 | Timeout |
 
@@ -409,6 +412,7 @@ $client = new JoplinSDK([
     "paging" => ["active" => true],
     "ratelimit" => ["active" => true],
     "retry" => ["active" => true],
+    "station" => ["active" => true],
     "test" => ["active" => true],
     "timeout" => ["active" => true],
   ],
@@ -419,24 +423,24 @@ $client = new JoplinSDK([
 ### Configuring features
 
 Each feature is inactive until switched on, and an SDK with no feature
-configured does no feature work at all. Every option below keeps its default
-unless you name it.
+configured does no feature work at all.
+Every option below keeps its default unless you name it.
 
-The array form of \`feature\` is significant: several features wrap the
+The array form of `feature` is significant: several features wrap the
 transport, and the order you list them in is the order they nest.
 
 #### Ordering
 
-`ratelimit`, `retry`, `timeout` wrap the transport. Each
+`ratelimit`, `retry`, `station`, `timeout` wrap the transport. Each
 wraps whatever is already installed, so **activation order is nesting order**:
 a feature activated later sits OUTSIDE one activated earlier, and sees the call
 first.
 
 That decides behaviour, not just sequence: a feature that short-circuits the
-call, such as a cache serving a hit, stops every feature nested inside it from
+call stops every feature nested inside it from
 ever seeing that call.
 
-`debug`, `idempotency`, `metrics`, `paging`, `test` attach to pipeline hooks
+`debug`, `idempotency`, `metrics`, `paging` attach to pipeline hooks
 rather than the transport, so their order does not affect what they observe.
 
 #### `debug`
@@ -514,6 +518,7 @@ Metrics.
 | Option | Type |
 |---|---|
 | `now` | function |
+| `sink` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.
@@ -542,6 +547,7 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
 
@@ -573,11 +579,11 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
 
 | Option | Type |
 |---|---|
+| `burst` | number |
 | `now` | function |
 | `sleep` | function |
 
@@ -629,6 +635,44 @@ its default unless you name it.
   sees. See [Ordering](#ordering) above.
 - Inactive by default: leaving it out costs nothing at runtime.
 
+#### `station`
+
+Station control surface binding for outbound integrations.
+
+**Configuration**
+
+| Option | Default |
+|---|---|
+| `active` | `false` |
+| `capture` | `'meta'` |
+| `fromEnv` | `true` |
+| `instance` | `''` |
+| `profile` | `''` |
+| `register` | `true` |
+| `secret` | `''` |
+| `url` | `''` |
+
+| Option | Type |
+|---|---|
+| `as` | string |
+| `calleropts` | map |
+| `station` | any |
+
+These take no default: the feature behaves one way when you supply them and
+another when you do not.
+
+**Usage**
+
+Set `feature.station.active` to true in the client options, and override any option above in the same entry. Every option keeps
+its default unless you name it.
+
+**Considerations**
+
+- Wraps the transport: its place in the activation order decides what it
+  sees. See [Ordering](#ordering) above.
+- Also attaches to pipeline hooks.
+- Inactive by default: leaving it out costs nothing at runtime.
+
 #### `test`
 
 Test transport.
@@ -654,10 +698,9 @@ its default unless you name it.
 
 **Considerations**
 
-- Attaches to pipeline hooks, not the transport, so activation order does
-  not change what it observes.
 - Installs the BASE transport that the wrapping features wrap, so it must be
   activated before them.
+- Also attaches to pipeline hooks.
 - Inactive by default: leaving it out costs nothing at runtime.
 
 #### `timeout`
@@ -674,6 +717,7 @@ Timeout.
 | Option | Type |
 |---|---|
 | `clearTimer` | function |
+| `now` | function |
 | `setTimer` | function |
 
 These take no default: the feature behaves one way when you supply them and

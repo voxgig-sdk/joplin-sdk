@@ -72,6 +72,16 @@ main: kit: entity: folder: {
       name: "create"
       points: [
         {
+          bf: [
+            "created_time"
+            "id"
+            "is_shared"
+            "parent_id"
+            "title"
+            "updated_time"
+            "user_created_time"
+            "user_updated_time"
+          ]
           co: {
             id: "POST /folders"
             source: "openapi3"
@@ -79,6 +89,10 @@ main: kit: entity: folder: {
           }
           m: "POST"
           o: "/folders"
+          rs: {
+            kind: "json"
+            media: "application/json"
+          }
           s: [
             {
               lit: "folders"
@@ -94,65 +108,6 @@ main: kit: entity: folder: {
     list: {
       name: "list"
       points: [
-        {
-          co: {
-            id: "GET /folders"
-            source: "openapi3"
-            version: 2
-          }
-          g: {
-            query: [
-              {
-                k: "query"
-                n: "field"
-                or: "field"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                k: "query"
-                n: "order_by"
-                or: "order_by"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                k: "query"
-                n: "order_dir"
-                or: "order_dir"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                ex: 1
-                k: "query"
-                n: "page"
-                or: "page"
-                r: false
-                t: "`$INTEGER`"
-              }
-            ]
-          }
-          m: "GET"
-          o: "/folders"
-          q: {
-            exist: [
-              "field"
-              "order_by"
-              "order_dir"
-              "page"
-            ]
-          }
-          s: [
-            {
-              lit: "folders"
-            }
-          ]
-          t: {
-            req: "`reqdata`"
-            res: "`body.items`"
-          }
-        }
         {
           co: {
             id: "GET /folders/{id}/notes"
@@ -171,10 +126,12 @@ main: kit: entity: folder: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
-                or: "field"
+                or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -184,9 +141,12 @@ main: kit: entity: folder: {
           q: {
             "$action": "note"
             exist: [
-              "field"
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {
@@ -200,6 +160,75 @@ main: kit: entity: folder: {
             }
           ]
           t: {
+            page: {
+              more: "`body.has_more`"
+            }
+            req: "`reqdata`"
+            res: "`body.items`"
+          }
+        }
+        {
+          co: {
+            id: "GET /folders"
+            source: "openapi3"
+            version: 2
+          }
+          g: {
+            query: [
+              {
+                explode: true
+                k: "query"
+                n: "field"
+                or: "fields"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                explode: true
+                k: "query"
+                n: "order_by"
+                or: "order_by"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                explode: true
+                k: "query"
+                n: "order_dir"
+                or: "order_dir"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                ex: 1
+                explode: true
+                k: "query"
+                n: "page"
+                or: "page"
+                r: false
+                style: "form"
+                t: "`$INTEGER`"
+              }
+            ]
+          }
+          m: "GET"
+          o: "/folders"
+          rs: {
+            kind: "json"
+            media: "application/json"
+          }
+          s: [
+            {
+              lit: "folders"
+            }
+          ]
+          t: {
+            page: {
+              more: "`body.has_more`"
+            }
             req: "`reqdata`"
             res: "`body.items`"
           }
@@ -227,10 +256,12 @@ main: kit: entity: folder: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
-                or: "field"
+                or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -239,9 +270,12 @@ main: kit: entity: folder: {
           o: "/folders/{id}"
           q: {
             exist: [
-              "field"
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {
@@ -304,6 +338,16 @@ main: kit: entity: folder: {
       name: "update"
       points: [
         {
+          bf: [
+            "created_time"
+            "id"
+            "is_shared"
+            "parent_id"
+            "title"
+            "updated_time"
+            "user_created_time"
+            "user_updated_time"
+          ]
           co: {
             id: "PUT /folders/{id}"
             source: "openapi3"
@@ -326,6 +370,10 @@ main: kit: entity: folder: {
             exist: [
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {

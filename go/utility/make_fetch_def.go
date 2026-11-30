@@ -1,8 +1,6 @@
 package utility
 
 import (
-	vs "github.com/voxgig-sdk/joplin-sdk/go/utility/struct"
-
 	"github.com/voxgig-sdk/joplin-sdk/go/core"
 )
 
@@ -32,12 +30,12 @@ func makeFetchDefUtil(ctx *core.Context) (map[string]any, error) {
 		"headers": spec.Headers,
 	}
 
+	if ctx.Ctrl != nil && ctx.Ctrl.Signal != nil {
+		fetchdef["signal"] = ctx.Ctrl.Signal
+	}
+
 	if spec.Body != nil {
-		if _, ok := spec.Body.(map[string]any); ok {
-			fetchdef["body"] = vs.Jsonify(spec.Body)
-		} else {
-			fetchdef["body"] = spec.Body
-		}
+		fetchdef["body"] = requestBody(ctx.Point, spec.Body)
 	}
 
 	return fetchdef, nil

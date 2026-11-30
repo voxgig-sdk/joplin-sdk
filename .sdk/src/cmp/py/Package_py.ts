@@ -5,6 +5,7 @@ import {
   cmp,
   collectDeps,
   pkgDescription,
+  tomlString,
   keywords,
   repoInfo, packageName,
   packageVersion
@@ -28,16 +29,16 @@ const Package = cmp(async function Package(props: any) {
 
   File({ name: 'pyproject.toml' }, () => {
     Content(`[build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "${distName}"
 version = "${packageVersion(model, target.name)}"
-description = "${pkgDescription(model, target.name)}"
+description = ${tomlString(pkgDescription(model, target.name))}
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 keywords = [${kw}]
 dependencies = [
 `)
@@ -52,6 +53,10 @@ dependencies = [
     }
 
     Content(`]
+
+# The opt-in requests transport (utility/requests_fetch.py).
+[project.optional-dependencies]
+requests = ["requests>=2.33"]
 
 [project.urls]
 Homepage = "${repoUrl}"
@@ -69,6 +74,13 @@ include = ["${model.const.Name.toLowerCase()}_sdk*"]
 # Ship the PEP 561 py.typed marker(s) so the inline type hints reach consumers.
 [tool.setuptools.package-data]
 "*" = ["py.typed"]
+`)
+  })
+
+  // setuptools puts the readme in the sdist but not the reference it links.
+  // A wheel holds only the package, so the sdist is where the docs travel.
+  File({ name: 'MANIFEST.in' }, () => {
+    Content(`include README.md REFERENCE.md
 `)
   })
 })

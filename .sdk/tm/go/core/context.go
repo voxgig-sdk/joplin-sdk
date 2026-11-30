@@ -1,6 +1,9 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"math/rand"
 	"strconv"
 	"sync"
@@ -20,6 +23,7 @@ type Context struct {
 	Config   map[string]any
 	Entopts  map[string]any
 	Options  map[string]any
+	CleanCfg any // the clean registry, beside the options rather than in them
 	Opmap    map[string]*Operation
 	Opmu     *sync.Mutex
 	Response *Response
@@ -78,10 +82,16 @@ func NewContext(ctxmap map[string]any, basectx *Context) *Context {
 					ctx.Ctrl.Actor = as
 				}
 			}
+			if a, ok := cm["accept"].(string); ok {
+				ctx.Ctrl.Accept = a
+			}
 			if p, ok := cm["paging"]; ok {
 				if pm, ok := p.(map[string]any); ok {
 					ctx.Ctrl.Paging = pm
 				}
+			}
+			if s, ok := cm["signal"].(context.Context); ok {
+				ctx.Ctrl.Signal = s
 			}
 		} else if ctrl, ok := c.(*Control); ok {
 			ctx.Ctrl = ctrl
@@ -128,6 +138,11 @@ func NewContext(ctxmap map[string]any, basectx *Context) *Context {
 	}
 	if ctx.Options == nil && basectx != nil {
 		ctx.Options = basectx.Options
+	}
+	if cc := getCtxProp(ctxmap, "cleancfg"); cc != nil {
+		ctx.CleanCfg = cc
+	} else if basectx != nil {
+		ctx.CleanCfg = basectx.CleanCfg
 	}
 
 	// Entity
@@ -253,7 +268,7 @@ func (ctx *Context) resolveOp(opname string) *Operation {
 	opcfg := vs.GetPath(ctx.Config, []any{"entity", entname, "op", opname})
 
 	input := "match"
-	if opname == "update" || opname == "create" {
+	if opname == "update" || opname == "create" || opname == "patch" {
 		input = "data"
 	}
 
@@ -278,12 +293,56 @@ func (ctx *Context) resolveOp(opname string) *Operation {
 		"points": targets,
 	})
 
+	// Every request racing to build this Operation gets the one stored first.
 	ctx.Opmu.Lock()
+	defer ctx.Opmu.Unlock()
+	if stored, ok := ctx.Opmap[cacheKey]; ok && stored != nil {
+		return stored
+	}
 	ctx.Opmap[cacheKey] = op
-	ctx.Opmu.Unlock()
 	return op
 }
 
 func (ctx *Context) MakeError(code string, msg string) *JoplinError {
 	return NewJoplinError(code, msg, ctx)
+}
+
+// The record a context serialises as; the options and the client stay out.
+func (ctx *Context) Record() map[string]any {
+	return map[string]any{
+		"id":       ctx.Id,
+		"op":       ctx.Op,
+		"spec":     ctx.Spec,
+		"entity":   ctx.Entity,
+		"result":   ctx.Result,
+		"response": ctx.Response,
+		"meta":     ctx.Meta,
+	}
+}
+
+// The serialised context leaves the pipeline (a logger, an error dump), so
+// it is cleaned; the live fields stay raw for the pipeline's own use. Value
+// receivers, so a dereferenced context prints the same way.
+func (ctx Context) cleaned() any {
+	record := ctx.Record()
+	if ctx.Utility != nil && ctx.Utility.Clean != nil {
+		return ctx.Utility.Clean(&ctx, record)
+	}
+	return record
+}
+
+func (ctx Context) MarshalJSON() ([]byte, error) {
+	return json.Marshal(ctx.cleaned())
+}
+
+func (ctx Context) String() string {
+	cleaned := ctx.cleaned()
+	if raw, err := json.Marshal(cleaned); err == nil {
+		return "Context " + string(raw)
+	}
+	return "Context " + fmt.Sprintf("%v", cleaned)
+}
+
+func (ctx Context) GoString() string {
+	return ctx.String()
 }

@@ -28,6 +28,7 @@ class RetryFeature extends BaseFeature_1.BaseFeature {
         const minDelay = null == opts.minDelay ? 50 : opts.minDelay;
         const maxDelay = null == opts.maxDelay ? 2000 : opts.maxDelay;
         const factor = null == opts.factor ? 2 : opts.factor;
+        const signal = fetchdef?.signal;
         let attempt = 0;
         let last;
         for (;;) {
@@ -41,6 +42,11 @@ class RetryFeature extends BaseFeature_1.BaseFeature {
                 res = err;
             }
             last = res;
+            // An abort is never retried, whatever the transport threw for it: the
+            // reason need not be an Error, so decide before the retryable test.
+            if (threw && true === signal?.aborted) {
+                throw signal.reason;
+            }
             const retryable = this._retryable(res);
             if (!retryable || attempt >= max) {
                 // Out of attempts: rethrow a thrown error to preserve pipeline
@@ -50,9 +56,12 @@ class RetryFeature extends BaseFeature_1.BaseFeature {
                 }
                 return res;
             }
+            if (true === signal?.aborted) {
+                throw signal.reason;
+            }
             const wait = this._backoff(res, attempt, minDelay, maxDelay, factor);
             this._track(ctx, attempt + 1, res, wait);
-            await this._sleep(wait);
+            await this._sleep(wait, signal);
             attempt++;
         }
     }
@@ -71,7 +80,7 @@ class RetryFeature extends BaseFeature_1.BaseFeature {
         return statuses.indexOf(status) >= 0;
     }
     _backoff(res, attempt, minDelay, maxDelay, factor) {
-        // Honour a server-provided Retry-After (seconds) when present.
+        // A server-provided Retry-After wins over the computed backoff.
         const ra = this._retryAfter(res);
         if (null != ra) {
             return Math.min(maxDelay, ra);
@@ -94,18 +103,18 @@ class RetryFeature extends BaseFeature_1.BaseFeature {
         if (null == v) {
             return null;
         }
-        const n = Number(v);
-        return isNaN(n) ? null : n * 1000;
+        return retryAfterMs(String(v), Date.now());
     }
-    _sleep(ms) {
+    _sleep(ms, signal) {
         if (null == ms || 0 >= ms) {
             return Promise.resolve();
         }
         const sleep = this._options.sleep;
         if ('function' === typeof sleep) {
-            return Promise.resolve(sleep(ms));
+            return this._untilAbort(Promise.resolve(sleep(ms)), signal);
         }
-        return new Promise((r) => setTimeout(r, ms));
+        let timer;
+        return this._untilAbort(new Promise((r) => { timer = setTimeout(r, ms); }), signal, () => clearTimeout(timer));
     }
     _track(ctx, attempt, res, wait) {
         const client = this._client;
@@ -122,4 +131,21 @@ class RetryFeature extends BaseFeature_1.BaseFeature {
     }
 }
 exports.RetryFeature = RetryFeature;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IMF_FIXDATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+// RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else null.
+function retryAfterMs(value, now) {
+    const s = value.replace(/^[ \t]+|[ \t]+$/g, '');
+    if (/^[0-9]+$/.test(s)) {
+        return Number(s) * 1000;
+    }
+    const m = IMF_FIXDATE.exec(s);
+    const month = null == m ? -1 : MONTHS.indexOf(m[2]);
+    if (null == m || month < 0 || +m[1] < 1 || 31 < +m[1] ||
+        23 < +m[4] || 59 < +m[5] || 60 < +m[6]) {
+        return null;
+    }
+    const at = Date.UTC(+m[3], month, +m[1], +m[4], +m[5], +m[6]);
+    return Math.max(0, at - now);
+}
 //# sourceMappingURL=RetryFeature.js.map

@@ -21,6 +21,25 @@
 
 #define FH __attribute__((unused)) static
 
+// ---- environment ------------------------------------------------------------
+
+// MinGW declares neither setenv nor unsetenv.
+FH void fh_setenv(const char* key, const char* val) {
+#ifdef _WIN32
+  _putenv_s(key, val);
+#else
+  setenv(key, val, 1);
+#endif
+}
+
+FH void fh_unsetenv(const char* key) {
+#ifdef _WIN32
+  _putenv_s(key, "");
+#else
+  unsetenv(key);
+#endif
+}
+
 // ---- feature presence -------------------------------------------------------
 
 FH bool fh_has_feature(const char* name) {
@@ -224,7 +243,7 @@ typedef struct {
 
 FH const char* fh_default_method(const char* op) {
   if (strcmp(op, "create") == 0) return "POST";
-  if (strcmp(op, "update") == 0) return "PATCH";
+  if (strcmp(op, "update") == 0 || strcmp(op, "patch") == 0) return "PATCH";
   if (strcmp(op, "remove") == 0) return "DELETE";
   return "GET";
 }
@@ -399,6 +418,7 @@ FH FhOpResult fh_op(FhHarness* h, FhOpSpec o) {
   voxgig_value* fetchdef = cmap(3, "url", v_str(url), "method", v_str(spec->method),
                                 "headers", v_share(spec->headers));
   if (spec->body && !v_is_noval(spec->body)) setp(fetchdef, "body", v_share(spec->body));
+  if (voxgig_is_func(ctx->ctrl->signal)) setp(fetchdef, "signal", v_share(ctx->ctrl->signal));
 
   PNError* ferr = NULL;
   voxgig_value* fetched = utility_fetch(util, ctx, url, fetchdef, &ferr);

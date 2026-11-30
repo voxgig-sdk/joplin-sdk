@@ -1,9 +1,16 @@
 
 import { Context, Spec } from '../types'
 
+import { chosenMedia, declaredMedia } from './MediaUtility'
+import { allowed } from './PrepareMethodUtility'
 
-// Create request specificaton.
+
 function makeSpec(ctx: Context): Spec | Error {
+  // A PreSpec hook's rejection, which the pipeline raises; ctx.spec stays a spec.
+  if (ctx.out.spec instanceof Error) {
+    return ctx.out.spec
+  }
+
   if (ctx.out.spec) {
     return ctx.spec = ctx.out.spec
   }
@@ -30,7 +37,7 @@ function makeSpec(ctx: Context): Spec | Error {
 
   ctx.spec.method = prepareMethod(ctx)
 
-  if (!options.allow.method.includes(ctx.spec.method)) {
+  if (!allowed(options.allow.method, ctx.spec.method)) {
     return ctx.error('spec_method_allow', 'Method "' + ctx.spec.method +
       '" not allowed by SDK option allow.method value: "' + options.allow.method + '"')
   }
@@ -39,13 +46,25 @@ function makeSpec(ctx: Context): Spec | Error {
   ctx.spec.query = prepareQuery(ctx)
   ctx.spec.headers = prepareHeaders(ctx)
 
+  // A call's accept names one declared response type, and wins over the client's.
+  if (null != ctx.ctrl.accept) {
+    const accept = chosenMedia(point, ctx.ctrl.accept)
+    if (null == accept) {
+      return ctx.error('spec_accept_undeclared', 'Accept "' + ctx.ctrl.accept +
+        '" is not a response type operation "' + ctx.op.name + '" declares (declared: ' +
+        (declaredMedia(point).join(', ') || 'none') + ').')
+    }
+    for (const key of Object.keys(ctx.spec.headers)) {
+      if ('accept' === key.toLowerCase()) delete ctx.spec.headers[key]
+    }
+    ctx.spec.headers.accept = accept
+  }
+
   if ('graphql' === (point as any).kind) {
     ctx.spec.body = utility.graphqlBody(ctx)
     ctx.spec.path = ''
-    // prepareQuery already copied the op's match arguments into the query
-    // string. Those same values are bound as operation variables, so leaving
-    // them would send /graphql?id=i1 — duplicating the argument, leaking it
-    // into the URL, and failing servers that reject unknown query params.
+    // The match arguments prepareQuery copied here travel as operation
+    // variables; sent twice, they would also leak into the URL.
     ctx.spec.query = {}
     ctx.spec.headers['content-type'] = utility.GRAPHQL_CONTENT_TYPE
   }
@@ -58,9 +77,15 @@ function makeSpec(ctx: Context): Spec | Error {
     ctx.ctrl.explain.spec = ctx.spec
   }
 
+  // Whatever prepareAuth sets in the query, under whichever name, is the
+  // credential; a key it leaves as it was is the caller's.
+  const query: Record<string, any> = { ...ctx.spec.query }
+
   const spec = prepareAuth(ctx)
 
   if (!(spec instanceof Error)) {
+    spec.authquery = Object.keys(spec.query || {})
+      .filter((key) => spec.query[key] !== query[key])
     ctx.spec = spec
   }
 

@@ -1,5 +1,5 @@
 
-import { cmp, File, Content } from '@voxgig/sdkgen'
+import { cmp, File, Content, fact } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -10,6 +10,13 @@ import {
 const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
   const { target } = props
   const { model } = props.ctx$
+  // The root README where the run writes one beside this target, and the
+  // target's own documents where it writes them.
+  const link = fact(target, 'link').readme
+  const own = fact(target, 'phase').readme
+  if ('' === link && !own) {
+    return
+  }
 
   const sdkbase = model.const.Name + '_sdk'
   const sdkfile = sdkbase + '.rb'
@@ -20,6 +27,14 @@ const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
   const entityLines = Object.values(entity)
     .filter((e: any) => e && e.active !== false)
     .map((e: any) => `    ${JSON.stringify(e.Name)} => ${JSON.stringify(e.name)},`)
+    .join('\n')
+
+  // The declared identity field of each entity that names one other than
+  // `id`, by fixture key: the mock keys a record by it, so the seed does too.
+  const idFieldLines = Object.values(entity)
+    .filter((e: any) => e && e.active !== false &&
+      'string' === typeof e.id?.field && '' !== e.id.field && 'id' !== e.id.field)
+    .map((e: any) => `    ${JSON.stringify(e.name)} => ${JSON.stringify(e.id.field)},`)
     .join('\n')
 
   File({ name: 'readme_examples_test.' + target.ext }, () => {
@@ -33,7 +48,7 @@ const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
 #   1. SYNTAX — 'ruby -c' on every block. Every documented ruby example must
 #      parse.
 #   2. RUN — every RUNNABLE block (one that constructs the SDK, drives client.,
-#      or performs an entity op load/list/create/update/remove) is EXECUTED
+#      or performs an entity op load/list/create/update/patch/remove) is EXECUTED
 #      offline in seeded test mode (${model.const.Name}SDK.test) against the real
 #      SDK. The captured output is scanned for a real Ruby-level error (undefined
 #      method, wrong number of arguments, NameError, ...) REGARDLESS of exit
@@ -55,10 +70,10 @@ require "tmpdir"
 class ReadmeExamplesTest < Minitest::Test
   # The three documentation sources this gate covers.
   DOCS = {
-    "root README" => File.join(__dir__, "..", "..", "README.md"),
-    "rb README" => File.join(__dir__, "..", "README.md"),
+${'' === link ? '' : `    "root README" => File.join(__dir__, "..", ${link.split('/').map((seg: string) => JSON.stringify(seg)).join(', ')}),
+`}${own ? `    "rb README" => File.join(__dir__, "..", "README.md"),
     "rb REFERENCE" => File.join(__dir__, "..", "REFERENCE.md"),
-  }
+` : ''}  }
   SDK = File.join(__dir__, "..", "${sdkfile}")
   SDK_CLASS = "${model.const.Name}SDK"
 
@@ -71,13 +86,27 @@ class ReadmeExamplesTest < Minitest::Test
 ${entityLines}
   }
 
+  # Fixture key => the entity's declared identity field, where it is not "id".
+  ID_FIELDS = {
+${idFieldLines}
+  }
+
   # Documented SDK method names — used only to recognise the NARROW
   # signature/method-table "illustration" class.
   METHODS = %w[options_map get_utility prepare direct data_get data_set match_get match_set make get_name]
 
+  # The client VARIABLE, not the word: a gem or package name carries the word
+  # between hyphens (voxgig-sdk-multifon-client-sdk).
+  CLIENT = /(?<![\\w\\-.\\/"'])client(?![\\w\\-\\/"'])/
+
   # Ruby-level errors that indicate a real bug in a documented example (as
-  # opposed to an expected not-found / domain error, which is tolerated).
-  FATAL = /NoMethodError|NameError|ArgumentError|undefined method|undefined local variable|uninitialized constant|wrong number of arguments/
+  # opposed to an expected not-found / domain error, which is tolerated), and
+  # the ScriptError classes an SDK that does not load raises.
+  FATAL = /NoMethodError|NameError|ArgumentError|SyntaxError|LoadError|NotImplementedError|undefined method|undefined local variable|uninitialized constant|wrong number of arguments/
+
+  # The one error a snippet may leave uncaught: the not-found a test-mode call
+  # gets for a record the mock does not hold.
+  NOT_FOUND = /\\b404\\b|not found/i
 
   # Extract every fenced ruby block from all three docs, each tagged with its
   # source doc label and its index within that doc.
@@ -102,8 +131,8 @@ ${entityLines}
   # an entity operation. Every runnable block MUST be executed.
   def runnable?(b)
     b =~ /#{Regexp.escape(SDK_CLASS)}\\.(?:new|test)\\b/ ||
-      b =~ /\\bclient\\./ ||
-      b =~ /\\.(?:load|list|create|update|remove)\\b/ ? true : false
+      b =~ /#{CLIENT}\\./ ||
+      b =~ /\\.(?:load|list|create|update|patch|remove)\\b/ ? true : false
   end
 
   # A block "mentions the SDK" when it references the client variable, the SDK
@@ -111,9 +140,9 @@ ${entityLines}
   # mentions the SDK but is not a signature illustration is an uncovered
   # runnable-looking block and must fail the completeness gate.
   def looks_sdk?(b)
-    return true if b =~ /\\bclient\\b/
+    return true if b =~ CLIENT
     return true if b =~ /\\b#{Regexp.escape(SDK_CLASS)}\\b/
-    return true if b =~ /\\.(?:load|list|create|update|remove)\\b/
+    return true if b =~ /\\.(?:load|list|create|update|patch|remove)\\b/
     ENTITIES.each_key { |name| return true if b =~ /\\.#{Regexp.escape(name)}\\b/ }
     false
   end
@@ -124,7 +153,7 @@ ${entityLines}
   # catch-all — so an unexecuted block that uses a client variable cannot hide here.
   def illustration?(b)
     return false if runnable?(b)
-    return false if b =~ /\\bclient\\b/
+    return false if b =~ CLIENT
     return true if b =~ /\\b#{Regexp.escape(SDK_CLASS)}\\b/
     METHODS.each { |m| return true if b =~ /\\b#{Regexp.escape(m)}\\s*\\(/ }
     false
@@ -152,6 +181,7 @@ ${entityLines}
         f.write(blk[:code])
         f.flush
         out, status = Open3.capture2e("ruby", "-c", f.path)
+        out.force_encoding(Encoding::UTF_8)
         failures << "#{blk[:doc]} ##{blk[:n]}:\\n#{out}\\n#{blk[:code]}" unless status.success?
       end
     end
@@ -161,25 +191,27 @@ ${entityLines}
   # Build the SDK 'entity' fixture option (as Ruby source) for the entities a
   # block references, falling back to seeding all entities when none are named.
   def fixtures_literal(block)
-    refs = ENTITIES.select { |name, _| block =~ /\\bclient\\.#{Regexp.escape(name)}\\b/ }
+    refs = ENTITIES.select { |name, _| block =~ /#{CLIENT}\\.#{Regexp.escape(name)}\\b/ }
     refs = ENTITIES if refs.empty?
     entity = {}
-    refs.each_value { |storage| entity[storage] = { "test01" => { "id" => "test01" } } }
+    refs.each_value do |storage|
+      record = { "id" => "test01" }
+      record[ID_FIELDS[storage]] = "test01" if ID_FIELDS.key?(storage)
+      entity[storage] = { "test01" => record }
+    end
     { "entity" => entity }.inspect
   end
 
   # Rewrite a runnable block into an executable offline test-mode program: the
   # doc's own require of the SDK file is stripped (we require it by absolute
-  # path); any real client constructor (.new/.test) becomes <Sdk>SDK.test(<fixtures>);
-  # a block that only uses a client variable gets such a constructor prepended. (The
-  # constructor arg-list match is deliberately shallow — it does not span nested
-  # parens — because runnable op blocks never build a client inline with a
-  # lambda/closure argument.)
+  # path); any real client constructor (.new/.test), its argument list matched
+  # to the parenthesis that balances it, becomes <Sdk>SDK.test(<fixtures>); a
+  # block that only uses a client variable gets such a constructor prepended.
   def to_runner(block)
     fixtures = fixtures_literal(block)
     # Drop the doc's own require of the SDK file; we require it by absolute path.
     block = block.gsub(/^[ \\t]*require(?:_relative|_once)?[^\\n]*#{Regexp.escape(SDK_BASE)}[^\\n]*\\r?\\n?/i, "")
-    ctor_re = /#{Regexp.escape(SDK_CLASS)}\\.(?:new|test)(?:\\([^()]*\\))?/
+    ctor_re = /#{Regexp.escape(SDK_CLASS)}\\.(?:new|test)(?<args>\\((?:[^()]|\\g<args>)*\\))?/
     body =
       if block =~ /#{Regexp.escape(SDK_CLASS)}\\.(?:new|test)\\b/
         block.gsub(ctor_re) { "#{SDK_CLASS}.test(#{fixtures})" }
@@ -192,9 +224,8 @@ ${entityLines}
   # Every RUNNABLE block is executed offline in test mode and must not raise a
   # real Ruby-level error — even one an error-handling example swallows in a
   # rescue and prints: the captured output is scanned for FATAL either way, so a
-  # programming error in a documented begin/rescue cannot slip through. Expected
-  # domain errors (e.g. "404: Not found") never match FATAL, so caught not-found
-  # cases stay tolerated.
+  # programming error in a documented begin/rescue cannot slip through. An SDK
+  # error the snippet leaves uncaught fails it too, unless it is a not-found.
   def test_ruby_examples_run_offline
     failures = []
     runnable = ruby_blocks.select { |blk| runnable?(blk[:code]) }
@@ -224,16 +255,22 @@ ${entityLines}
         driver = File.join(dir, "_driver.rb")
         File.write(driver, batch_driver(paths))
         out, status = Open3.capture2e("ruby", driver)
+        # A pipe is tagged with the locale's encoding; the snippets wrote UTF-8.
+        out.force_encoding(Encoding::UTF_8)
 
         runnable.each_with_index do |blk, i|
           seg = batch_segment(out, i)
           code = status.exitstatus
-          if seg.nil?
-            solo, sstatus = Open3.capture2e("ruby", paths[i])
-            seg = solo
+          solo = seg.nil?
+          if solo
+            alone, sstatus = Open3.capture2e("ruby", paths[i])
+            alone.force_encoding(Encoding::UTF_8)
+            seg = alone
             code = sstatus.exitstatus
           end
-          if seg =~ FATAL
+          raised = seg[/^FATAL: (.*)$/, 1]
+          raised = seg if raised.nil? && code != 0 && solo
+          if seg =~ FATAL || (!raised.nil? && raised !~ NOT_FOUND)
             failures << "#{blk[:doc]} ##{blk[:n]} (exit #{code}):\\n#{seg}\\n#{blk[:code]}"
           end
         end
@@ -264,7 +301,7 @@ ${entityLines}
         puts
         puts "@@VOXBEGIN \\#{i}"
         begin
-          Module.new.module_eval(File.read(path), path)
+          Module.new.module_eval(File.read(path, encoding: "UTF-8"), path)
         rescue Exception => e
           puts "FATAL: \\#{e.class}: \\#{e.message}"
         end

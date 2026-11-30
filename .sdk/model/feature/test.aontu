@@ -11,8 +11,8 @@ main: kit: feature: test: {
   transport: 'base'
 
   config: {
-    # Test mode is not active by default, unlike most features
-    options: active: false
+    # Test mode is off until a client activates it
+    options: active: *false | boolean
   }
 
   hook: {

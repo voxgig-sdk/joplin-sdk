@@ -1,9 +1,11 @@
 -- ProjectName SDK
 
+local json = require("dkjson")
 local vs = require("utility.struct.struct")
 local Utility = require("core.utility_type")
 local Spec = require("core.spec")
 local helpers = require("core.helpers")
+local unreadable_body = require("utility.unreadable_body")
 
 -- Load utility registration (populates Utility._registrar)
 require("utility.register")
@@ -16,7 +18,53 @@ local features_factory = require("features")
 
 
 local ProjectNameSDK = {}
-ProjectNameSDK.__index = ProjectNameSDK
+
+-- The options and the root context both hold the credential. They live in
+-- a side table rather than in the client, so a dump or an encoder walking
+-- the client's fields never reaches them; `sdk.options` still reads and
+-- writes through the metamethods, and options_map() is the documented way
+-- to read the credential back.
+local HIDDEN = { options = true, _rootctx = true }
+local SLOTS = setmetatable({}, { __mode = "k" })
+
+ProjectNameSDK.__index = function(self, key)
+  local member = rawget(ProjectNameSDK, key)
+  if member ~= nil then
+    return member
+  end
+  if HIDDEN[key] then
+    local slots = SLOTS[self]
+    return slots ~= nil and slots[key] or nil
+  end
+  return nil
+end
+
+ProjectNameSDK.__newindex = function(self, key, val)
+  if HIDDEN[key] then
+    local slots = SLOTS[self]
+    if slots == nil then
+      slots = {}
+      SLOTS[self] = slots
+    end
+    slots[key] = val
+  else
+    rawset(self, key, val)
+  end
+end
+
+-- The client's own record: what a serialiser or clean's snapshot sees in
+-- place of the client, so neither reaches the options through it.
+function ProjectNameSDK:to_record()
+  return { sdk = "ProjectName", mode = self.mode }
+end
+
+ProjectNameSDK.__tostring = function(self)
+  return "ProjectNameSDK mode=" .. tostring(self.mode)
+end
+
+ProjectNameSDK.__tojson = function(self)
+  return json.encode(self:to_record())
+end
 
 
 local function _make_feature(name)
@@ -59,29 +107,63 @@ function ProjectNameSDK.new(options)
 
   -- Add features in the resolved order (make_options puts an explicit list
   -- order first, else defaults to test-first). Ordering matters: the `test`
-  -- feature installs the base mock transport and the transport features
-  -- (retry/cache/netsim/proxy/ratelimit) wrap whatever is current, so `test`
+  -- feature installs the base mock transport and the features whose model
+  -- declares `transport: 'wrap'` wrap whatever is current, so `test`
   -- must be added before them to sit at the base of the chain.
   local feature_opts = helpers.to_map(vs.getprop(self.options, "feature"))
+  local function active(fname)
+    local fopts = feature_opts ~= nil and helpers.to_map(feature_opts[fname]) or nil
+    return fopts ~= nil and fopts["active"] == true
+  end
+  local extend = {}
+  local given = vs.getprop(self.options, "extend")
+  if type(given) == "table" then
+    for _, f in ipairs(given) do
+      if type(f) == "table" and type(f.get_name) == "function" then
+        table.insert(extend, f)
+      end
+    end
+  end
+  local placed = {}
   if feature_opts ~= nil then
     local featureorder = vs.getpath(self.options, "__derived__.featureorder")
     if type(featureorder) == "table" then
       for _, fname in ipairs(featureorder) do
-        local fopts = helpers.to_map(feature_opts[fname])
-        if fopts ~= nil and fopts["active"] == true then
-          utility.feature_add(self._rootctx, _make_feature(fname))
+        if active(fname) then
+          -- An active name with no generated class is legal when an
+          -- extend-supplied instance carries that name (station's adopt
+          -- path): the instance takes the slot the order gives its name.
+          local carried = nil
+          if features_factory[fname] == nil then
+            for _, f in ipairs(extend) do
+              if f:get_name() == fname then
+                carried = f
+                break
+              end
+            end
+          end
+          if carried ~= nil then
+            placed[carried] = true
+            utility.feature_add(self._rootctx, carried)
+          else
+            utility.feature_add(self._rootctx, _make_feature(fname))
+          end
         end
       end
     end
   end
 
-  -- Add extension features.
-  local extend = vs.getprop(self.options, "extend")
-  if type(extend) == "table" then
-    for _, f in ipairs(extend) do
-      if type(f) == "table" and type(f.get_name) == "function" then
-        utility.feature_add(self._rootctx, f)
-      end
+  -- An extend feature is active by its option, else by its own flag.
+  local function ext_active(f)
+    local fopts = feature_opts ~= nil and helpers.to_map(feature_opts[f:get_name()]) or nil
+    if fopts ~= nil and fopts["active"] ~= nil then
+      return fopts["active"] == true
+    end
+    return f.active == true
+  end
+  for _, f in ipairs(extend) do
+    if not placed[f] and ext_active(f) then
+      utility.feature_add(self._rootctx, f)
     end
   end
 
@@ -145,7 +227,15 @@ function ProjectNameSDK:prepare(fetchargs)
   if type(path) ~= "string" then path = "" end
 
   local method = vs.getprop(fetchargs, "method") or "GET"
-  if type(method) ~= "string" then method = "GET" end
+  if type(method) ~= "string" or method == "" then method = "GET" end
+  method = string.upper(method)
+
+  local allow_method = vs.getpath(options, "allow.method")
+  if not helpers.allowed(allow_method, method) then
+    return nil, ctx:make_error("spec_method_allow",
+      'Method "' .. method ..
+      '" not allowed by SDK option allow.method value: "' .. tostring(allow_method or "") .. '"')
+  end
 
   local params = helpers.to_map(vs.getprop(fetchargs, "params")) or {}
   local query = helpers.to_map(vs.getprop(fetchargs, "query")) or {}
@@ -180,6 +270,20 @@ function ProjectNameSDK:prepare(fetchargs)
     end
   end
 
+  -- A raw request has no point to declare its response type, so it asks
+  -- for the JSON it reads: an API that negotiates on Accept otherwise
+  -- answers in its own default format. A caller's own accept wins.
+  local has_accept = false
+  for k, _ in pairs(ctx.spec.headers) do
+    if string.lower(tostring(k)) == "accept" then
+      has_accept = true
+      break
+    end
+  end
+  if not has_accept then
+    ctx.spec.headers["accept"] = "application/json"
+  end
+
   local _, err = utility.prepare_auth(ctx)
   if err ~= nil then
     return nil, err
@@ -203,8 +307,7 @@ end
 
 -- Is this raw-access op permitted by the SDK's allow.op option?
 function ProjectNameSDK:_op_allowed(op)
-  local allow = vs.getpath(self.options, "allow.op")
-  return type(allow) == "string" and allow:find(op, 1, true) ~= nil
+  return helpers.allowed(vs.getpath(self.options, "allow.op"), op)
 end
 
 
@@ -243,7 +346,7 @@ function ProjectNameSDK:_raw_request(fetchargs)
   local fetched, fetch_err = utility.fetcher(ctx, url, fetchdef)
 
   if fetch_err ~= nil then
-    return { ok = false, err = fetch_err }, nil
+    return { ok = false, err = utility.clean(ctx, fetch_err) }, nil
   end
 
   if fetched == nil then
@@ -266,6 +369,7 @@ function ProjectNameSDK:_raw_request(fetchargs)
     local no_body = status == 204 or status == 304 or tostring(content_length) == "0"
 
     local json_data = nil
+    local body_err = nil
     if not no_body then
       local jf = vs.getprop(fetched, "json")
       if type(jf) == "function" then
@@ -275,14 +379,27 @@ function ProjectNameSDK:_raw_request(fetchargs)
         end
         -- Non-JSON body: json_data stays nil, status/headers preserved.
       end
+      if vs.getprop(fetched, "unreadable") == true then
+        local failed = nil
+        if status < 200 or status >= 300 then
+          failed = ctx:make_error("request_status",
+            "request: " .. tostring(status) .. ": " .. tostring(vs.getprop(fetched, "statusText")))
+        end
+        body_err = unreadable_body(ctx, status, headers, vs.getprop(fetched, "body"),
+          fetchdef["headers"], failed)
+      end
     end
 
-    return {
-      ok = status >= 200 and status < 300,
+    local out = {
+      ok = body_err == nil and status >= 200 and status < 300,
       status = status,
       headers = headers,
       data = json_data,
-    }, nil
+    }
+    if body_err ~= nil then
+      out.err = utility.clean(ctx, body_err)
+    end
+    return out, nil
   end
 
   return {
@@ -301,8 +418,8 @@ end
 -- a top-level `errors` array, so status alone would report a failed query as
 -- ok.
 --
--- NOTE: like direct, this bypasses the feature pipeline — no retry, ratelimit
--- or paging features apply.
+-- NOTE: like direct, this bypasses the feature pipeline: no feature hook runs
+-- on this path.
 function ProjectNameSDK:graphql(query, variables, ctrl)
   if not self:_op_allowed("graphql") then
     return self:_op_denied("graphql"), nil

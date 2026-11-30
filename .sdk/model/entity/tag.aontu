@@ -59,6 +59,14 @@ main: kit: entity: tag: {
       name: "create"
       points: [
         {
+          bf: [
+            "created_time"
+            "id"
+            "title"
+            "updated_time"
+            "user_created_time"
+            "user_updated_time"
+          ]
           co: {
             id: "POST /tags"
             source: "openapi3"
@@ -66,6 +74,10 @@ main: kit: entity: tag: {
           }
           m: "POST"
           o: "/tags"
+          rs: {
+            kind: "json"
+            media: "application/json"
+          }
           s: [
             {
               lit: "tags"
@@ -81,65 +93,6 @@ main: kit: entity: tag: {
     list: {
       name: "list"
       points: [
-        {
-          co: {
-            id: "GET /tags"
-            source: "openapi3"
-            version: 2
-          }
-          g: {
-            query: [
-              {
-                k: "query"
-                n: "field"
-                or: "field"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                k: "query"
-                n: "order_by"
-                or: "order_by"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                k: "query"
-                n: "order_dir"
-                or: "order_dir"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                ex: 1
-                k: "query"
-                n: "page"
-                or: "page"
-                r: false
-                t: "`$INTEGER`"
-              }
-            ]
-          }
-          m: "GET"
-          o: "/tags"
-          q: {
-            exist: [
-              "field"
-              "order_by"
-              "order_dir"
-              "page"
-            ]
-          }
-          s: [
-            {
-              lit: "tags"
-            }
-          ]
-          t: {
-            req: "`reqdata`"
-            res: "`body.items`"
-          }
-        }
         {
           co: {
             id: "GET /tags/{id}/notes"
@@ -158,10 +111,12 @@ main: kit: entity: tag: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
-                or: "field"
+                or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -171,9 +126,12 @@ main: kit: entity: tag: {
           q: {
             "$action": "note"
             exist: [
-              "field"
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {
@@ -187,6 +145,75 @@ main: kit: entity: tag: {
             }
           ]
           t: {
+            page: {
+              more: "`body.has_more`"
+            }
+            req: "`reqdata`"
+            res: "`body.items`"
+          }
+        }
+        {
+          co: {
+            id: "GET /tags"
+            source: "openapi3"
+            version: 2
+          }
+          g: {
+            query: [
+              {
+                explode: true
+                k: "query"
+                n: "field"
+                or: "fields"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                explode: true
+                k: "query"
+                n: "order_by"
+                or: "order_by"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                explode: true
+                k: "query"
+                n: "order_dir"
+                or: "order_dir"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                ex: 1
+                explode: true
+                k: "query"
+                n: "page"
+                or: "page"
+                r: false
+                style: "form"
+                t: "`$INTEGER`"
+              }
+            ]
+          }
+          m: "GET"
+          o: "/tags"
+          rs: {
+            kind: "json"
+            media: "application/json"
+          }
+          s: [
+            {
+              lit: "tags"
+            }
+          ]
+          t: {
+            page: {
+              more: "`body.has_more`"
+            }
             req: "`reqdata`"
             res: "`body.items`"
           }
@@ -214,10 +241,12 @@ main: kit: entity: tag: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
-                or: "field"
+                or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -226,9 +255,12 @@ main: kit: entity: tag: {
           o: "/tags/{id}"
           q: {
             exist: [
-              "field"
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {
@@ -291,6 +323,14 @@ main: kit: entity: tag: {
       name: "update"
       points: [
         {
+          bf: [
+            "created_time"
+            "id"
+            "title"
+            "updated_time"
+            "user_created_time"
+            "user_updated_time"
+          ]
           co: {
             id: "PUT /tags/{id}"
             source: "openapi3"
@@ -313,6 +353,10 @@ main: kit: entity: tag: {
             exist: [
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {

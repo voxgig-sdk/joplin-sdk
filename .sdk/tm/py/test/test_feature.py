@@ -349,6 +349,74 @@ class TestCacheFeature:
         assert json_func() == {"v": 1}
         assert json_func() == {"v": 1}
 
+    def test_a_body_that_declares_another_type_than_json_passes_by_unread(self):
+        sent = []
+
+        def reply(_n, _fd):
+            res = make_response(200, None, {"content-type": "audio/wav"})
+            res["body"] = b"RIFF"
+            sent.append(res)
+            return res
+
+        server, calls = recording_server(reply)
+        h = make_client([{"name": "cache"}], server=server)
+        a = h.op(op="load", path="/w/1/audio")
+        b = h.op(op="load", path="/w/1/audio")
+        assert len(calls) == 2, "the body was stored"
+        assert a["ctx"].response is sent[0], "the cache handed on a copy it had read"
+        assert b["ctx"].response is sent[1]
+        assert h.client._cache["bypass"] == 2
+
+    def test_keys_on_the_request_headers(self):
+        server, calls = recording_server()
+        h = make_client([{"name": "cache", "options": {"ttl": 10000}}],
+                        server=server)
+        h.op(op="load", path="/w/1", headers={"x-tenant": "tenant-a"})
+        h.op(op="load", path="/w/1", headers={"X-Tenant": "tenant-b"})
+        assert len(calls) == 2
+        h.op(op="load", path="/w/1", headers={"x-tenant": "tenant-b"})
+        assert len(calls) == 2
+        cache = [f for f in h.client.features if f.name == "cache"][0]
+        assert "tenant-" not in "\n".join(cache.store.keys())
+
+    def test_a_write_drops_its_collection(self):
+        server, calls = recording_server()
+        h = make_client([{"name": "cache", "options": {"ttl": 10000}}],
+                        server=server)
+        paths = ["/w/1", "/w", "/w/1/part", "/other/1", "/w/2"]
+        for path in paths:
+            h.op(op="load", path=path)
+        h.op(op="update", method="PUT", path="/w/1")
+        for path in paths:
+            h.op(op="load", path=path)
+        assert len(calls) == 9
+        assert h.client._cache["hit"] == 2
+
+    def test_cache_control_prevents_storing(self):
+        for control in ["no-store", "private", "No-Cache", "max-age=60, private"]:
+            server, calls = recording_server(
+                lambda _n, _fd: make_response(200, {"ok": True}, {"Cache-Control": control}))
+            h = make_client([{"name": "cache", "options": {"ttl": 10000}}],
+                            server=server)
+            h.op(op="load", path="/w")
+            h.op(op="load", path="/w")
+            assert len(calls) == 2, control
+
+    def test_max_age_caps_the_ttl(self):
+        clock = make_clock()
+        server, calls = recording_server(
+            lambda _n, _fd: make_response(200, {"ok": True}, {"cache-control": "max-age=1"}))
+        h = make_client([{"name": "cache",
+                          "options": {"ttl": 10000, "now": clock.now}}],
+                        server=server)
+        h.op(op="load", path="/w")
+        clock.advance(500)
+        h.op(op="load", path="/w")
+        assert len(calls) == 1
+        clock.advance(600)
+        h.op(op="load", path="/w")
+        assert len(calls) == 2
+
     def test_inactive_cache_does_not_wrap(self):
         server, calls = recording_server()
         h = make_client([{"name": "cache", "options": {"active": False}}],
@@ -476,6 +544,14 @@ class TestMetricsFeature:
         assert metrics["total"]["err"] == 1
         assert metrics["ops"]["widget.load"]["count"] == 2
 
+    def test_sink_gets_the_counters_once_per_operation(self):
+        seen = []
+        h = make_client([{"name": "metrics", "options": {"sink": seen.append}}])
+        h.op(op="load")
+        h.op(op="list")
+        assert [m["total"]["count"] for m in seen] == [1, 2]
+        assert seen[1]["ops"]["widget.list"]["count"] == 1
+
     def test_injected_clock_records_duration(self):
         clock = make_clock()
 
@@ -551,7 +627,9 @@ class TestTelemetryFeature:
     def test_default_id_generation_and_no_exporter(self):
         h = make_client([{"name": "telemetry"}])
         h.op(op="load")
-        assert h.client._telemetry["spans"][0]["traceId"].startswith("t")
+        span = h.client._telemetry["spans"][0]
+        assert re.fullmatch(r"[0-9a-f]{32}", span["traceId"]) and span["traceId"].strip("0")
+        assert re.fullmatch(r"[0-9a-f]{16}", span["spanId"]) and span["spanId"].strip("0")
 
     def test_inactive_telemetry_records_nothing(self):
         h = make_client([{"name": "telemetry", "options": {"active": False}}])
@@ -572,7 +650,7 @@ class TestDebugFeature:
         entries = h.client._debug["entries"]
         assert len(entries) == 1  # ring buffer capped at max
         assert len(seen) == 2
-        assert seen[0]["headers"]["authorization"] == "<redacted>"
+        assert seen[0]["headers"]["authorization"] == "[redacted]"
 
     # Drives netsim as the simulated network: runnable only when this
     # SDK was generated with it (the harness skips absent features).
@@ -593,7 +671,7 @@ class TestDebugFeature:
                                       "redact": ["x-secret"]}}])
         h.op(op="load", headers={"x-secret": "hide", "x-ok": "show"})
         entry = h.client._debug["entries"][0]
-        assert entry["headers"]["x-secret"] == "<redacted>"
+        assert entry["headers"]["x-secret"] == "[redacted]"
         assert entry["headers"]["x-ok"] == "show"
         assert entry["durationMs"] == 0
 
@@ -650,6 +728,29 @@ class TestAuditFeature:
         h = make_client([{"name": "audit", "options": {"active": False}}])
         h.op(op="load")
         assert len(h.client._audit["records"]) == 0
+
+
+# --- one call, one id -------------------------------------------------------
+@pytest.mark.skipif(not (has_feature("telemetry") and has_feature("debug")
+                         and has_feature("audit")),
+                    reason="telemetry, debug or audit not in this SDK")
+class TestOneCallOneId:
+
+    def test_telemetry_debug_and_audit_carry_one_calls_context_id(self):
+        h = make_client([{"name": "telemetry"}, {"name": "debug"},
+                         {"name": "audit"}])
+        h.op(op="load")
+        h.op(op="list")
+
+        def ids(recs):
+            return [rec.get("correlationId") for rec in recs]
+
+        calls = ids(h.client._audit["records"])
+        assert len(calls) == 2
+        assert all(isinstance(cid, str) and cid != "" for cid in calls), calls
+        assert calls[0] != calls[1]
+        assert ids(h.client._telemetry["spans"]) == calls
+        assert ids(h.client._debug["entries"]) == calls
 
 
 # --- clienttrack ------------------------------------------------------------------

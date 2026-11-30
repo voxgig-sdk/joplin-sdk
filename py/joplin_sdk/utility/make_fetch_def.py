@@ -1,7 +1,7 @@
 # Joplin SDK utility: make_fetch_def
 
 from __future__ import annotations
-from joplin_sdk.utility.voxgig_struct import voxgig_struct as vs
+from joplin_sdk.utility.media import request_body
 
 
 def make_fetch_def_util(ctx):
@@ -28,10 +28,10 @@ def make_fetch_def_util(ctx):
         "headers": spec.headers,
     }
 
+    if getattr(ctx.ctrl, "signal", None) is not None:
+        fetchdef["signal"] = ctx.ctrl.signal
+
     if spec.body is not None:
-        if isinstance(spec.body, dict):
-            fetchdef["body"] = vs.jsonify(spec.body)
-        else:
-            fetchdef["body"] = spec.body
+        fetchdef["body"] = request_body(ctx.point, spec.body)
 
     return fetchdef, None

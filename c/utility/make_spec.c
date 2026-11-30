@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 Spec* make_spec_util(Context* ctx, PNError** err) {
   *err = NULL;
@@ -39,7 +40,7 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
 
   voxgig_value* allow_method_v = getpath2(options, "allow", "method");
   const char* allow_method = voxgig_is_string(allow_method_v) ? voxgig_as_string(allow_method_v) : "";
-  if (!strstr(allow_method, method)) {
+  if (!allow_list_has(allow_method_v, method)) {
     char buf[512];
     snprintf(buf, sizeof(buf),
              "Method \"%s\" not allowed by SDK option allow.method value: \"%s\"",
@@ -52,6 +53,37 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
   spec->query = prepare_query_util(ctx);
   spec->headers = prepare_headers_util(ctx);
 
+  // A call's accept names one declared response type, and wins over the client's.
+  if (ctx->ctrl && ctx->ctrl->accept) {
+    const char* accept = media_chosen(ctx->point, ctx->ctrl->accept);
+    if (NULL == accept) {
+      voxgig_value* declared = media_declared(ctx->point);
+      voxgig_list* dl = voxgig_as_list(declared);
+      char names[512] = "";
+      for (size_t i = 0; i < dl->len; i++) {
+        if (0 < i) strncat(names, ", ", sizeof(names) - strlen(names) - 1);
+        strncat(names, voxgig_as_string(dl->items[i]), sizeof(names) - strlen(names) - 1);
+      }
+      voxgig_release(declared);
+      char buf[768];
+      snprintf(buf, sizeof(buf),
+               "Accept \"%s\" is not a response type operation \"%s\" declares (declared: %s).",
+               ctx->ctrl->accept, ctx->op ? ctx->op->name : "", '\0' == names[0] ? "none" : names);
+      *err = context_make_error(ctx, "spec_accept_undeclared", buf);
+      return NULL;
+    }
+    voxgig_strvec keys = voxgig_keysof(spec->headers);
+    for (size_t i = 0; i < keys.len; i++) {
+      if (0 == strcasecmp(keys.data[i], "accept")) {
+        voxgig_value* key = voxgig_new_string(keys.data[i]);
+        voxgig_delprop(spec->headers, key);
+        voxgig_release(key);
+      }
+    }
+    voxgig_strvec_free(&keys);
+    setp(spec->headers, "accept", voxgig_new_string(accept));
+  }
+
   voxgig_value* pkind = getp(ctx->point, "kind");
   bool is_graphql = voxgig_is_string(pkind) &&
                     strcmp(voxgig_as_string(pkind), "graphql") == 0;
@@ -59,7 +91,7 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
   if (is_graphql) {
     // GraphQL addresses one endpoint: no path parts, no query string, and
     // the body carries the operation. prepare_body is skipped deliberately
-    // — it only emits a body for data-input ops, whereas every GraphQL op
+    // — it builds only a REST body, whereas every GraphQL op
     // posts one, including load/list/remove.
     spec->body = graphql_body_util(ctx);
     spec_set_path(spec, "");
@@ -80,8 +112,24 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
     setp(c->explain, "spec", spec_to_value(spec));
   }
 
+  // Whatever prepare_auth sets in the query, under whichever name, is the
+  // credential; a key it leaves as it was is the caller's.
+  voxgig_value* query = v_clone(spec->query);
+
   Spec* spec2 = prepare_auth_util(ctx, err);
   if (*err) return NULL;
+
+  spec2->authquery = voxgig_new_list();
+  if (voxgig_is_map(spec2->query)) {
+    voxgig_map* qm = voxgig_as_map(spec2->query);
+    for (size_t i = 0; i < qm->len; i++) {
+      voxgig_value* was = getp(query, qm->entries[i].key);
+      if (v_is_noval(was) || !v_eq(was, qm->entries[i].value)) {
+        voxgig_list_push(voxgig_as_list(spec2->authquery),
+          voxgig_new_string(qm->entries[i].key));
+      }
+    }
+  }
 
   ctx->spec = spec2;
   return spec2;

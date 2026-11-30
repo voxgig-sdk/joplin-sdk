@@ -11,6 +11,8 @@ class Context {
     out = {};
     // Store for the current operation.
     current = new WeakMap();
+    // Set by makeError as it fires PreUnexpected, which fires once per operation.
+    unexpectedFired = false;
     ctrl = {};
     meta = {};
     client;
@@ -20,6 +22,8 @@ class Context {
     config;
     entopts;
     options;
+    // The clean registry, which holds every registered credential in plain form.
+    cleancfg;
     opmap;
     response;
     result;
@@ -45,6 +49,7 @@ class Context {
         this.config = (0, StructUtility_1.getprop)(ctxmap, 'config', (0, StructUtility_1.getprop)(basectx, 'config'));
         this.entopts = (0, StructUtility_1.getprop)(ctxmap, 'entopts', (0, StructUtility_1.getprop)(basectx, 'entopts'));
         this.options = (0, StructUtility_1.getprop)(ctxmap, 'options', (0, StructUtility_1.getprop)(basectx, 'options'));
+        this.cleancfg = (0, StructUtility_1.getprop)(ctxmap, 'cleancfg', (0, StructUtility_1.getprop)(basectx, 'cleancfg'));
         this.entity = (0, StructUtility_1.getprop)(ctxmap, 'entity', (0, StructUtility_1.getprop)(basectx, 'entity'));
         this.shared = (0, StructUtility_1.getprop)(ctxmap, 'shared', (0, StructUtility_1.getprop)(basectx, 'shared'));
         this.opmap = (0, StructUtility_1.getprop)(ctxmap, 'opmap', (0, StructUtility_1.getprop)(basectx, 'opmap'));
@@ -65,7 +70,7 @@ class Context {
         if (null == op && null != opname) {
             const opcfg = (0, StructUtility_1.getpath)(this.config, ['entity', entname, 'op', opname]);
             let input = 'match';
-            if ('update' === opname || 'create' === opname) {
+            if ('update' === opname || 'create' === opname || 'patch' === opname) {
                 input = 'data';
             }
             op = new Operation_1.Operation({
@@ -81,8 +86,10 @@ class Context {
     error(code, msg) {
         return new JoplinError_1.JoplinError(code, msg, this);
     }
+    // The serialised context leaves the pipeline (a logger, an error dump), so
+    // it is cleaned; the live fields stay raw for the pipeline's own use.
     toJSON() {
-        return {
+        const record = {
             id: this.id,
             op: this.op,
             spec: this.spec,
@@ -91,6 +98,8 @@ class Context {
             response: this.response,
             meta: this.meta,
         };
+        const clean = this.utility?.clean;
+        return 'function' === typeof clean ? clean(this, record) : record;
     }
     toString() {
         return 'Context ' + this.utility?.struct.jsonify(this.toJSON());

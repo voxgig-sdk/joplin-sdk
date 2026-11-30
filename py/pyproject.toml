@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,11 +8,15 @@ version = "0.0.1"
 description = "Unofficial generated Python SDK for the Joplin Data public API. Not affiliated with or endorsed by the upstream API provider."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 keywords = ["voxgig", "sdk", "generated-sdk", "openapi", "api-client", "joplin"]
 dependencies = [
-    "requests>=2.33",
+    "voxgig-station>=0.5.0",
 ]
+
+# The opt-in requests transport (utility/requests_fetch.py).
+[project.optional-dependencies]
+requests = ["requests>=2.33"]
 
 [project.urls]
 Homepage = "https://github.com/voxgig-sdk/joplin-sdk"

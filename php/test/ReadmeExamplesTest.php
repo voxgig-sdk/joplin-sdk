@@ -11,7 +11,7 @@ declare(strict_types=1);
 //   1. SYNTAX — 'php -l' on every block (a leading <?php is prepended when the
 //      snippet omits one). Every documented php example must parse.
 //   2. RUN — every RUNNABLE block (one that constructs the SDK, drives
-//      \$client->, or performs an entity op load/list/create/update/remove) is
+//      \$client->, or performs an entity op load/list/create/update/patch/remove) is
 //      EXECUTED offline in seeded test mode (JoplinSDK::test)
 //      against the real SDK. The captured output is scanned for a real
 //      PHP-level error (undefined method, wrong-arg-count, TypeError, ...)
@@ -45,6 +45,11 @@ class ReadmeExamplesTest extends TestCase
         "Tag" => "tag",
     ];
 
+    // Fixture key => the entity's declared identity field, where it is not "id".
+    private const ID_FIELDS = [
+
+    ];
+
     // Documented SDK method names — used only to recognise the NARROW
     // signature/method-table "illustration" class.
     private const METHODS = [
@@ -64,6 +69,10 @@ class ReadmeExamplesTest extends TestCase
     // these two patterns it could not, so a syntax error in a runnable example
     // would have passed both gates.
     private const FATAL = '/(Call to undefined method|Call to undefined function|Call to a member function|ArgumentCountError|Too few arguments|Undefined constant|Uncaught TypeError|ParseError|Parse error|Allowed memory size|Cannot use object of type)/';
+    // The one error a snippet may leave uncaught: the not-found a test-mode
+    // call gets for a record the mock does not hold.
+    private const UNCAUGHT = '/^(?:FATAL: |PHP Fatal error: +Uncaught |Fatal error: +Uncaught )(.*)$/m';
+    private const NOT_FOUND = '/\b404\b|not found/i';
 
     // The three documentation sources this gate covers.
     private function docs(): array
@@ -106,7 +115,7 @@ class ReadmeExamplesTest extends TestCase
         return preg_match('/new\s+' . $cls . '\b/', $b) === 1
             || preg_match('/' . $cls . '::test\b/', $b) === 1
             || preg_match('/\$client\s*->/', $b) === 1
-            || preg_match('/->\s*(?:load|list|create|update|remove)\s*\(/', $b) === 1;
+            || preg_match('/->\s*(?:load|list|create|update|patch|remove)\s*\(/', $b) === 1;
     }
 
     /**
@@ -123,7 +132,7 @@ class ReadmeExamplesTest extends TestCase
         if (preg_match('/\b' . preg_quote(self::SDK_CLASS, '/') . '\b/', $b) === 1) {
             return true;
         }
-        if (preg_match('/->\s*(?:load|list|create|update|remove)\b/', $b) === 1) {
+        if (preg_match('/->\s*(?:load|list|create|update|patch|remove)\b/', $b) === 1) {
             return true;
         }
         foreach (array_keys(self::ENTITIES) as $name) {
@@ -215,6 +224,16 @@ class ReadmeExamplesTest extends TestCase
         $this->assertSame([], $failures, "docs php blocks with syntax errors:\n" . implode("\n\n", $failures));
     }
 
+    /** The one mock record seeded per entity, keyed as the mock keys it. */
+    private static function seedRecord(string $storage): array
+    {
+        $record = ["id" => "test01"];
+        if (isset(self::ID_FIELDS[$storage])) {
+            $record[self::ID_FIELDS[$storage]] = "test01";
+        }
+        return $record;
+    }
+
     /**
      * Build the SDK 'entity' fixture option for the entities a block references,
      * falling back to seeding all entities when none are named.
@@ -224,12 +243,12 @@ class ReadmeExamplesTest extends TestCase
         $refs = [];
         foreach (self::ENTITIES as $name => $storage) {
             if (preg_match('/\$client->' . preg_quote($name, '/') . '\b/', $block)) {
-                $refs[$storage] = ["test01" => ["id" => "test01"]];
+                $refs[$storage] = ["test01" => self::seedRecord($storage)];
             }
         }
         if (empty($refs)) {
             foreach (self::ENTITIES as $storage) {
-                $refs[$storage] = ["test01" => ["id" => "test01"]];
+                $refs[$storage] = ["test01" => self::seedRecord($storage)];
             }
         }
         return ["entity" => $refs];
@@ -238,11 +257,10 @@ class ReadmeExamplesTest extends TestCase
     /**
      * Rewrite a runnable block into an executable offline test-mode program: the
      * doc's own require of the SDK file is stripped (we require it by absolute
-     * path); any real client constructor (new <Sdk>SDK / <Sdk>SDK::test) becomes
+     * path); any real client constructor (new <Sdk>SDK / <Sdk>SDK::test), its
+     * argument list matched to the parenthesis that balances it, becomes
      * <Sdk>SDK::test(<fixtures>); a block that only uses \$client gets such a
-     * constructor prepended. (The constructor arg-list match is deliberately
-     * shallow — it does not span nested parens — because runnable op blocks
-     * never build a client inline with a closure argument.)
+     * constructor prepended.
      */
     private function toRunner(string $block, string $sdk): string
     {
@@ -255,7 +273,7 @@ class ReadmeExamplesTest extends TestCase
             '',
             $body
         );
-        $ctorRe = '/(?:new\s+' . preg_quote($cls, '/') . '|' . preg_quote($cls, '/') . '::test)(?:\([^()]*\))?/';
+        $ctorRe = '/(?:new\s+' . preg_quote($cls, '/') . '|' . preg_quote($cls, '/') . '::test)(?<args>\((?:[^()]++|(?&args))*\))?/';
         if (preg_match($ctorRe, $body)) {
             $body = preg_replace_callback($ctorRe, function () use ($cls, $fixtures) {
                 return $cls . '::test(' . $fixtures . ')';
@@ -271,8 +289,8 @@ class ReadmeExamplesTest extends TestCase
      * real PHP-level error — even one an error-handling example swallows in a
      * catch (Throwable) and echoes via getMessage(): the captured output is
      * scanned for FATAL either way, so a programming error in a documented
-     * try/catch cannot slip through. Expected domain errors (e.g. "404: Not
-     * found") never match FATAL, so caught not-found cases stay tolerated.
+     * try/catch cannot slip through. An SDK error the snippet leaves uncaught
+     * fails it too, unless it is a not-found.
      */
     public function test_php_examples_run_offline(): void
     {
@@ -328,7 +346,9 @@ class ReadmeExamplesTest extends TestCase
                     [$seg, $src] = $this->runOutput('php ' . escapeshellarg($paths[$i]));
                     $rc = $src;
                 }
-                if (preg_match(self::FATAL, $seg) === 1) {
+                $uncaught = preg_match(self::UNCAUGHT, $seg, $raised) === 1 &&
+                    preg_match(self::NOT_FOUND, $raised[1]) !== 1;
+                if (preg_match(self::FATAL, $seg) === 1 || $uncaught) {
                     $failures[] = $blk['doc'] . ' #' . $blk['n'] . ' (exit ' . $rc . "):\n" . $seg . "\n" . $blk['code'];
                 }
             }
@@ -364,6 +384,9 @@ class ReadmeExamplesTest extends TestCase
                 $tail = '';
             }
             $window = $tail . $chunk;
+            if (preg_match(self::UNCAUGHT, $chunk) === 1) {
+                $summary .= "\n" . substr(trim($chunk), 0, 512) . "\n";
+            }
             if (!$reported && preg_match(self::FATAL, $window, $error, PREG_OFFSET_CAPTURE)) {
                 $summary .= "\n" . substr($window, max(0, $error[0][1] - 100), 512) . "\n";
                 $reported = true;

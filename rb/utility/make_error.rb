@@ -2,6 +2,7 @@
 require_relative '../core/operation'
 require_relative '../core/result'
 require_relative '../core/error'
+require_relative 'clean'
 module JoplinUtilities
   MakeError = ->(ctx, err) {
     if ctx.nil?
@@ -18,9 +19,12 @@ module JoplinUtilities
     err = result.err if err.nil?
     err = ctx.make_error("unknown", "unknown error") if err.nil?
 
+    # A bare context (no client, no utility) still cleans, through the
+    # schema defaults.
+    clean = ctx.utility&.clean || JoplinUtilities::Clean
+
     errmsg = err.is_a?(JoplinError) ? err.msg : err.to_s
-    msg = "JoplinSDK: #{opname}: #{errmsg}"
-    msg = ctx.utility.clean.call(ctx, msg)
+    msg = clean.call(ctx, "JoplinSDK: #{opname}: #{errmsg}")
 
     result.err = nil
     spec = ctx.spec
@@ -29,22 +33,28 @@ module JoplinUtilities
       ctx.ctrl.explain["err"] = { "message" => msg }
     end
 
-    sdk_err = JoplinError.new("", msg, ctx)
-    sdk_err.result = ctx.utility.clean.call(ctx, result)
-    sdk_err.spec = ctx.utility.clean.call(ctx, spec)
+    # The context stays reachable for a debugger (`err.ctx`) and is left out
+    # of every serialiser the error defines; result and spec are cleaned
+    # COPIES, so masking them never masks the pipeline's own objects.
+    sdk_err = JoplinError.new(msg, ctx: ctx)
+    sdk_err.result = clean.call(ctx, result)
+    sdk_err.spec = clean.call(ctx, spec)
 
     # Promote the HTTP status to the top level, so a consumer can branch on
     # `err.status` / `err.not_found?` instead of reaching into `err.result`.
     sdk_err.status = result.status.nil? ? -1 : result.status
     sdk_err.code = err.code if err.is_a?(JoplinError)
 
+    clean.call(ctx, sdk_err)
+
     ctx.ctrl.err = sdk_err
 
-    # Fire PreUnexpected so observability features (metrics, telemetry, audit,
-    # debug) close/record error paths that never reach PreDone (e.g. a PrePoint
-    # rbac short-circuit). Fires after ctx.ctrl.err is set so hooks can read the
-    # error; features guard against double-recording when PreDone already fired.
+    # Fire PreUnexpected so features hooked on it close/record error paths that
+    # never reach PreDone (e.g. a PrePoint short-circuit). Fires after
+    # ctx.ctrl.err is set so hooks can read the error; features guard against
+    # double-recording when PreDone already fired.
     if ctx.utility && ctx.utility.feature_hook
+      ctx.unexpected_fired = true
       ctx.utility.feature_hook.call(ctx, "PreUnexpected")
     end
 

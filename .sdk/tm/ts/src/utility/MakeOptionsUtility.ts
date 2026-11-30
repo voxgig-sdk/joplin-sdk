@@ -2,6 +2,8 @@
 import { Context } from '../types'
 import { OPTSPEC } from '../Schema'
 
+import { clean, cleanAdd, cleanAddSensitive, makeCleanConfig, splitvalues } from './CleanUtility'
+
 
 function makeOptions(ctx: Context) {
   const utility = ctx.utility
@@ -11,11 +13,24 @@ function makeOptions(ctx: Context) {
   const setprop = struct.setprop
   const merge = struct.merge
   const validate = struct.validate
-  const escre = struct.escre
 
-  let opts = { ...(options || {}) }
+  let opts = struct.clone(options || {})
 
   const authSuppressed = null === (options || {}).auth
+
+  let config = ctx.config || {}
+  let cfgopts = config.options || {}
+
+  // The registry exists BEFORE validation, so rejecting a mistyped credential
+  // is clean too. An absent block is left out, or merge would erase the defaults.
+  const layer = (b: any) => null != b && 'object' === typeof b && !Array.isArray(b) ? b : {}
+  const cleancfg = makeCleanConfig(merge([{}, (OPTSPEC as any).clean,
+    struct.clone(layer(cfgopts.clean)), layer(opts.clean)]))
+  const cleanctx: any = { cleancfg }
+  cleanAddSensitive(cleanctx, settings(opts))
+  for (const raw of [...splitvalues(cfgopts.clean?.values), ...splitvalues(opts.clean?.values)]) {
+    cleanAdd(cleanctx, raw)
+  }
 
   let featureorder: string[] = []
   if (Array.isArray(opts.feature)) {
@@ -30,23 +45,30 @@ function makeOptions(ctx: Context) {
     opts = { ...opts, feature: fmap }
   }
 
+  const fdefaults = featureDefaults(struct, config.feature, opts.feature)
+  if (fdefaults !== opts.feature) {
+    opts = { ...opts, feature: fdefaults }
+  }
+
   const customUtils = opts.utility || {}
   for (let [key, val] of items(customUtils)) {
     setprop(utility, key, val)
   }
 
-  let config = ctx.config || {}
-  let cfgopts = config.options || {}
-
   const optspec = OPTSPEC
 
-  // Clone the config side before merging: `config` is a module-level
-  // singleton in ts/js, and merge would otherwise use its nested maps as
-  // merge TARGETS — one instance's options (server, headers, ...) would
-  // contaminate every instance constructed after it.
+  // Both sides are clones: merge uses their nested maps as merge TARGETS, so
+  // the module-level `config` singleton would carry one instance's options
+  // into the next, and the caller's own maps would be swapped for merge's.
   opts = merge([{}, struct.clone(cfgopts), opts])
 
-  opts = validate(opts, optspec)
+  try {
+    refuseStrayKeys(opts, optspec)
+    opts = validate(opts, optspec)
+  }
+  catch (err: any) {
+    throw clean(cleanctx, err)
+  }
 
   opts.system = opts.system || {}
   if (null == opts.system.fetch) {
@@ -79,11 +101,12 @@ function makeOptions(ctx: Context) {
       })
   }
 
-  // Resolve the feature add-order: an explicit array order (above) wins;
-  // otherwise order the map test-first, then the remaining names sorted, so
-  // the outcome is deterministic and `test` is always the base transport.
-  if (0 === featureorder.length) {
-    let names = Object.keys(opts.feature || {}).sort()
+  // Resolve the feature add-order: an explicit array order (above) wins, and
+  // the names it leaves out follow it test-first, then sorted, so the outcome
+  // is deterministic and `test` is the base transport of a map.
+  {
+    let names = Object.keys(opts.feature || {})
+      .filter((n: string) => !featureorder.includes(n)).sort()
     names = names.indexOf('test') < 0
       ? names
       : ['test'].concat(names.filter((n: string) => 'test' !== n))
@@ -92,26 +115,75 @@ function makeOptions(ctx: Context) {
       names.splice(si, 1)
       names.splice(names.indexOf('test') + 1, 0, 'station')
     }
-    featureorder = names
+    featureorder = featureorder.concat(names)
   }
 
-  opts.__derived__ = {
-    clean: {
-      keyre: undefined
-    },
-    featureorder,
-  }
+  opts.__derived__ = { featureorder }
 
-  const keyre = opts.clean.keys
-    .split(/\s*,\s*/)
-    .filter((s: string) => null != s && '' !== s)
-    .map((key: string) => escre(key)).join('|')
+  // Beside the options, not in them: options() hands them to callers.
+  ctx.cleancfg = cleancfg
 
-  if ('' != keyre) {
-    opts.__derived__.clean.keyre = keyre
-  }
+  // Again over the merged result: the config's own defaults can carry one.
+  cleanAddSensitive(cleanctx, settings(opts))
 
   return opts
+}
+
+// Before validate: the struct's own refusal prints the value without its
+// functions, so a misspelled callback key would go unnamed.
+function refuseStrayKeys(opts: any, optspec: any) {
+  const fspecs = optspec.feature || {}
+  for (const [name, fopts] of Object.entries<any>(opts.feature || {})) {
+    const spec = specMap(fspecs[name])
+    if (null == spec || spec['`$OPEN`'] || null == fopts || 'object' !== typeof fopts) {
+      continue
+    }
+    const stray = Object.keys(fopts)
+      .filter((k) => undefined !== fopts[k] && !Object.prototype.hasOwnProperty.call(spec, k))
+    if (0 < stray.length) {
+      throw new Error('Unexpected keys at field feature.' + name + ': ' + stray.join(', '))
+    }
+  }
+}
+
+
+function specMap(spec: any): any {
+  const alts = Array.isArray(spec) ? spec.slice('`$NOF`' === spec[0] ? 2 : 0) : [spec]
+  return alts.find((a: any) => null != a && 'object' === typeof a && !Array.isArray(a))
+}
+
+
+// The model's options for a feature sit beneath the caller's, key by key: a
+// key the caller sets replaces the default whole, so a list is never merged.
+function featureDefaults(struct: any, cfgfeature: any, feature: any): any {
+  const isMap = (b: any) => null != b && 'object' === typeof b && !Array.isArray(b)
+  if (null != feature && !isMap(feature)) {
+    return feature
+  }
+  const out: any = { ...(feature || {}) }
+  for (const name of Object.keys(cfgfeature || {})) {
+    const dflt = cfgfeature[name]?.options
+    const given = out[name]
+    if (!isMap(dflt) || (null == given && true !== dflt.active) ||
+      (null != given && !isMap(given))) {
+      continue
+    }
+    out[name] = { ...struct.clone(dflt), ...(given || {}) }
+  }
+  return null == feature && 0 === Object.keys(out).length ? feature : out
+}
+
+
+// Registration skips entity blocks, and rbac's rules, keyed by entity and op names.
+function settings(opts: any): any {
+  const plain = (b: any, name?: string) => null != b && 'object' === typeof b && !Array.isArray(b)
+    ? { ...b, entity: undefined, ...('rbac' === name ? { rules: undefined } : {}) } : b
+  const feature = Array.isArray(opts.feature) ? opts.feature.map((b: any) => plain(b, b?.name))
+    : null != opts.feature && 'object' === typeof opts.feature
+      ? Object.fromEntries(Object.entries(opts.feature).map(([k, v]) => [k, plain(v, k)]))
+      : opts.feature
+  return { ...opts, clean: undefined, __derived__: undefined, entity: undefined,
+    test: plain(opts.test), feature }
 }
 
 

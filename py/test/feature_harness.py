@@ -2,12 +2,12 @@
 #
 # Offline feature-test harness for the generated SDK.
 #
-# Feature behaviour (retry, cache, rbac, telemetry, ...) is unit-tested by
-# driving each feature class through a faithful miniature of the real
-# operation pipeline against a configurable mock transport — the same hook
-# order and short-circuit rules as the generated entity op code, but with
-# no live server and no API-specific fixtures. Feature instances are built
-# via the generated `features._make_feature`, so only features actually
+# Feature behaviour is unit-tested by driving each feature class through a
+# faithful miniature of the real operation pipeline against a configurable
+# mock transport — the same hook order and short-circuit rules as the
+# generated entity op code, but with no live server and no API-specific
+# fixtures. Feature instances are built via the generated
+# `features._make_feature`, so only features actually
 # present in this SDK are exercised (see `has_feature`).
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from joplin_sdk.core.control import JoplinControl
 from joplin_sdk.core.error import JoplinError
 from joplin_sdk.core.result import JoplinResult
 from joplin_sdk.core.spec import JoplinSpec
+from joplin_sdk.utility.clean import clean_util, clean_add_util
 
 
 # True when this SDK was generated with the named feature.
@@ -96,7 +97,7 @@ def recording_server(reply=None):
 def default_method(op):
     if op == "create":
         return "POST"
-    if op == "update":
+    if op == "update" or op == "patch":
         return "PATCH"
     if op == "remove":
         return "DELETE"
@@ -115,6 +116,9 @@ def build_url(spec):
 class _Utility:
     def __init__(self, fetcher):
         self.fetcher = fetcher
+        # The real ones: every feature record leaves through clean.
+        self.clean = clean_util
+        self.clean_add = clean_add_util
 
         def param(ctx, name):
             params = ctx.spec.params if ctx.spec is not None else {}

@@ -1,8 +1,8 @@
 package = "voxgig-sdk-joplin-sdk"
 version = "0.0.1-1"
 source = {
-  -- git+https (GitHub dropped git:// in 2022); pin the install to the release
-  -- tag pushed by `make publish`, and point at the lua/ subdir of the monorepo.
+  -- git+https (GitHub dropped git:// in 2022), at the release tag
+  -- `make publish` pushes when there is one, in the package's subdir.
   url = "git+https://github.com/voxgig-sdk/joplin-sdk.git",
   tag = "lua/v0.0.1",
   dir = "joplin-sdk/lua"
@@ -34,6 +34,8 @@ build = {
     ["feature.paging_feature"] = "feature/paging_feature.lua",
     ["feature.ratelimit_feature"] = "feature/ratelimit_feature.lua",
     ["feature.retry_feature"] = "feature/retry_feature.lua",
+    ["feature.station_feature"] = "feature/station_feature.lua",
+    ["feature.station.voxgig_station"] = "feature/station/voxgig_station.lua",
     ["feature.test_feature"] = "feature/test_feature.lua",
     ["feature.timeout_feature"] = "feature/timeout_feature.lua",
   }

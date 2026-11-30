@@ -42,7 +42,7 @@ module JoplinConfig
             "now" => "`$FUNCTION`",
             "onEntry" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "idempotency" => {
@@ -64,7 +64,7 @@ module JoplinConfig
           "optspec" => {
             "keygen" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "metrics" => {
@@ -73,8 +73,9 @@ module JoplinConfig
           },
           "optspec" => {
             "now" => "`$FUNCTION`",
+            "sink" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "paging" => {
@@ -84,6 +85,7 @@ module JoplinConfig
             "cursorParam" => "cursor",
             "firstVar" => "first",
             "limitParam" => "limit",
+            "next" => "auto",
             "pageParam" => "page",
             "startPage" => 1,
           },
@@ -91,20 +93,20 @@ module JoplinConfig
             "limit" => "`$NUMBER`",
             "ops" => "`$LIST`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none",
         },
         "ratelimit" => {
           "options" => {
             "active" => false,
-            "burst" => 5,
             "rate" => 5,
           },
           "optspec" => {
+            "burst" => "`$NUMBER`",
             "now" => "`$FUNCTION`",
             "sleep" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap",
         },
         "retry" => {
@@ -128,7 +130,26 @@ module JoplinConfig
             "jitter" => "`$BOOLEAN`",
             "sleep" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
+          "transport" => "wrap",
+        },
+        "station" => {
+          "options" => {
+            "active" => false,
+            "capture" => "meta",
+            "fromEnv" => true,
+            "instance" => "",
+            "profile" => "",
+            "register" => true,
+            "secret" => "",
+            "url" => "",
+          },
+          "optspec" => {
+            "as" => "`$STRING`",
+            "calleropts" => "`$MAP`",
+            "station" => "`$ANY`",
+          },
+          "strict" => true,
           "transport" => "wrap",
         },
         "test" => {
@@ -139,7 +160,7 @@ module JoplinConfig
             "entity" => "`$MAP`",
             "net" => "`$MAP`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "base",
         },
         "timeout" => {
@@ -149,9 +170,10 @@ module JoplinConfig
           },
           "optspec" => {
             "clearTimer" => "`$FUNCTION`",
+            "now" => "`$FUNCTION`",
             "setTimer" => "`$FUNCTION`",
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap",
         },
       },
@@ -250,6 +272,10 @@ module JoplinConfig
                   },
                   "args" => {},
                   "select" => {},
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
+                  },
                 },
               ],
             },
@@ -257,6 +283,64 @@ module JoplinConfig
               "input" => "data",
               "name" => "list",
               "points" => [
+                {
+                  "kind" => "http",
+                  "method" => "GET",
+                  "orig" => "/folders/{id}/notes",
+                  "segments" => [
+                    {
+                      "lit" => "folders",
+                    },
+                    {
+                      "var" => "id",
+                    },
+                    {
+                      "lit" => "notes",
+                    },
+                  ],
+                  "parts" => [
+                    "folders",
+                    "{id}",
+                    "notes",
+                  ],
+                  "rename" => {},
+                  "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
+                    "req" => "`reqdata`",
+                    "res" => "`body.items`",
+                  },
+                  "args" => {
+                    "params" => [
+                      {
+                        "name" => "id",
+                        "orig" => "id",
+                        "type" => "`$STRING`",
+                        "kind" => "param",
+                        "reqd" => true,
+                      },
+                    ],
+                    "query" => [
+                      {
+                        "name" => "field",
+                        "orig" => "fields",
+                        "type" => "`$STRING`",
+                        "kind" => "query",
+                      },
+                    ],
+                  },
+                  "select" => {
+                    "$action" => "note",
+                    "exist" => [
+                      "id",
+                    ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
+                  },
+                },
                 {
                   "kind" => "http",
                   "method" => "GET",
@@ -271,6 +355,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -278,7 +365,7 @@ module JoplinConfig
                     "query" => [
                       {
                         "name" => "field",
-                        "orig" => "field",
+                        "orig" => "fields",
                         "type" => "`$STRING`",
                         "kind" => "query",
                       },
@@ -303,65 +390,10 @@ module JoplinConfig
                       },
                     ],
                   },
-                  "select" => {
-                    "exist" => [
-                      "field",
-                      "order_by",
-                      "order_dir",
-                      "page",
-                    ],
-                  },
-                },
-                {
-                  "kind" => "http",
-                  "method" => "GET",
-                  "orig" => "/folders/{id}/notes",
-                  "segments" => [
-                    {
-                      "lit" => "folders",
-                    },
-                    {
-                      "var" => "id",
-                    },
-                    {
-                      "lit" => "notes",
-                    },
-                  ],
-                  "parts" => [
-                    "folders",
-                    "{id}",
-                    "notes",
-                  ],
-                  "rename" => {},
-                  "transform" => {
-                    "req" => "`reqdata`",
-                    "res" => "`body.items`",
-                  },
-                  "args" => {
-                    "params" => [
-                      {
-                        "name" => "id",
-                        "orig" => "id",
-                        "type" => "`$STRING`",
-                        "kind" => "param",
-                        "reqd" => true,
-                      },
-                    ],
-                    "query" => [
-                      {
-                        "name" => "field",
-                        "orig" => "field",
-                        "type" => "`$STRING`",
-                        "kind" => "query",
-                      },
-                    ],
-                  },
-                  "select" => {
-                    "$action" => "note",
-                    "exist" => [
-                      "field",
-                      "id",
-                    ],
+                  "select" => {},
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -404,7 +436,7 @@ module JoplinConfig
                     "query" => [
                       {
                         "name" => "field",
-                        "orig" => "field",
+                        "orig" => "fields",
                         "type" => "`$STRING`",
                         "kind" => "query",
                       },
@@ -412,9 +444,12 @@ module JoplinConfig
                   },
                   "select" => {
                     "exist" => [
-                      "field",
                       "id",
                     ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -503,6 +538,10 @@ module JoplinConfig
                     "exist" => [
                       "id",
                     ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -647,6 +686,10 @@ module JoplinConfig
                   },
                   "args" => {},
                   "select" => {},
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
+                  },
                 },
               ],
             },
@@ -654,6 +697,64 @@ module JoplinConfig
               "input" => "data",
               "name" => "list",
               "points" => [
+                {
+                  "kind" => "http",
+                  "method" => "GET",
+                  "orig" => "/notes/{id}/tags",
+                  "segments" => [
+                    {
+                      "lit" => "notes",
+                    },
+                    {
+                      "var" => "id",
+                    },
+                    {
+                      "lit" => "tags",
+                    },
+                  ],
+                  "parts" => [
+                    "notes",
+                    "{id}",
+                    "tags",
+                  ],
+                  "rename" => {},
+                  "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
+                    "req" => "`reqdata`",
+                    "res" => "`body.items`",
+                  },
+                  "args" => {
+                    "params" => [
+                      {
+                        "name" => "id",
+                        "orig" => "id",
+                        "type" => "`$STRING`",
+                        "kind" => "param",
+                        "reqd" => true,
+                      },
+                    ],
+                    "query" => [
+                      {
+                        "name" => "field",
+                        "orig" => "fields",
+                        "type" => "`$STRING`",
+                        "kind" => "query",
+                      },
+                    ],
+                  },
+                  "select" => {
+                    "$action" => "tag",
+                    "exist" => [
+                      "id",
+                    ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
+                  },
+                },
                 {
                   "kind" => "http",
                   "method" => "GET",
@@ -668,6 +769,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -675,7 +779,7 @@ module JoplinConfig
                     "query" => [
                       {
                         "name" => "field",
-                        "orig" => "field",
+                        "orig" => "fields",
                         "type" => "`$STRING`",
                         "kind" => "query",
                       },
@@ -700,65 +804,10 @@ module JoplinConfig
                       },
                     ],
                   },
-                  "select" => {
-                    "exist" => [
-                      "field",
-                      "order_by",
-                      "order_dir",
-                      "page",
-                    ],
-                  },
-                },
-                {
-                  "kind" => "http",
-                  "method" => "GET",
-                  "orig" => "/notes/{id}/tags",
-                  "segments" => [
-                    {
-                      "lit" => "notes",
-                    },
-                    {
-                      "var" => "id",
-                    },
-                    {
-                      "lit" => "tags",
-                    },
-                  ],
-                  "parts" => [
-                    "notes",
-                    "{id}",
-                    "tags",
-                  ],
-                  "rename" => {},
-                  "transform" => {
-                    "req" => "`reqdata`",
-                    "res" => "`body.items`",
-                  },
-                  "args" => {
-                    "params" => [
-                      {
-                        "name" => "id",
-                        "orig" => "id",
-                        "type" => "`$STRING`",
-                        "kind" => "param",
-                        "reqd" => true,
-                      },
-                    ],
-                    "query" => [
-                      {
-                        "name" => "field",
-                        "orig" => "field",
-                        "type" => "`$STRING`",
-                        "kind" => "query",
-                      },
-                    ],
-                  },
-                  "select" => {
-                    "$action" => "tag",
-                    "exist" => [
-                      "field",
-                      "id",
-                    ],
+                  "select" => {},
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -801,7 +850,7 @@ module JoplinConfig
                     "query" => [
                       {
                         "name" => "field",
-                        "orig" => "field",
+                        "orig" => "fields",
                         "type" => "`$STRING`",
                         "kind" => "query",
                       },
@@ -809,9 +858,12 @@ module JoplinConfig
                   },
                   "select" => {
                     "exist" => [
-                      "field",
                       "id",
                     ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -900,6 +952,10 @@ module JoplinConfig
                     "exist" => [
                       "id",
                     ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -976,6 +1032,10 @@ module JoplinConfig
                   },
                   "args" => {},
                   "select" => {},
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
+                  },
                 },
               ],
             },
@@ -983,6 +1043,64 @@ module JoplinConfig
               "input" => "data",
               "name" => "list",
               "points" => [
+                {
+                  "kind" => "http",
+                  "method" => "GET",
+                  "orig" => "/tags/{id}/notes",
+                  "segments" => [
+                    {
+                      "lit" => "tags",
+                    },
+                    {
+                      "var" => "id",
+                    },
+                    {
+                      "lit" => "notes",
+                    },
+                  ],
+                  "parts" => [
+                    "tags",
+                    "{id}",
+                    "notes",
+                  ],
+                  "rename" => {},
+                  "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
+                    "req" => "`reqdata`",
+                    "res" => "`body.items`",
+                  },
+                  "args" => {
+                    "params" => [
+                      {
+                        "name" => "id",
+                        "orig" => "id",
+                        "type" => "`$STRING`",
+                        "kind" => "param",
+                        "reqd" => true,
+                      },
+                    ],
+                    "query" => [
+                      {
+                        "name" => "field",
+                        "orig" => "fields",
+                        "type" => "`$STRING`",
+                        "kind" => "query",
+                      },
+                    ],
+                  },
+                  "select" => {
+                    "$action" => "note",
+                    "exist" => [
+                      "id",
+                    ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
+                  },
+                },
                 {
                   "kind" => "http",
                   "method" => "GET",
@@ -997,6 +1115,9 @@ module JoplinConfig
                   ],
                   "rename" => {},
                   "transform" => {
+                    "page" => {
+                      "more" => "`body.has_more`",
+                    },
                     "req" => "`reqdata`",
                     "res" => "`body.items`",
                   },
@@ -1004,7 +1125,7 @@ module JoplinConfig
                     "query" => [
                       {
                         "name" => "field",
-                        "orig" => "field",
+                        "orig" => "fields",
                         "type" => "`$STRING`",
                         "kind" => "query",
                       },
@@ -1029,65 +1150,10 @@ module JoplinConfig
                       },
                     ],
                   },
-                  "select" => {
-                    "exist" => [
-                      "field",
-                      "order_by",
-                      "order_dir",
-                      "page",
-                    ],
-                  },
-                },
-                {
-                  "kind" => "http",
-                  "method" => "GET",
-                  "orig" => "/tags/{id}/notes",
-                  "segments" => [
-                    {
-                      "lit" => "tags",
-                    },
-                    {
-                      "var" => "id",
-                    },
-                    {
-                      "lit" => "notes",
-                    },
-                  ],
-                  "parts" => [
-                    "tags",
-                    "{id}",
-                    "notes",
-                  ],
-                  "rename" => {},
-                  "transform" => {
-                    "req" => "`reqdata`",
-                    "res" => "`body.items`",
-                  },
-                  "args" => {
-                    "params" => [
-                      {
-                        "name" => "id",
-                        "orig" => "id",
-                        "type" => "`$STRING`",
-                        "kind" => "param",
-                        "reqd" => true,
-                      },
-                    ],
-                    "query" => [
-                      {
-                        "name" => "field",
-                        "orig" => "field",
-                        "type" => "`$STRING`",
-                        "kind" => "query",
-                      },
-                    ],
-                  },
-                  "select" => {
-                    "$action" => "note",
-                    "exist" => [
-                      "field",
-                      "id",
-                    ],
+                  "select" => {},
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -1130,7 +1196,7 @@ module JoplinConfig
                     "query" => [
                       {
                         "name" => "field",
-                        "orig" => "field",
+                        "orig" => "fields",
                         "type" => "`$STRING`",
                         "kind" => "query",
                       },
@@ -1138,9 +1204,12 @@ module JoplinConfig
                   },
                   "select" => {
                     "exist" => [
-                      "field",
                       "id",
                     ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],
@@ -1229,6 +1298,10 @@ module JoplinConfig
                     "exist" => [
                       "id",
                     ],
+                  },
+                  "response" => {
+                    "kind" => "json",
+                    "media" => "application/json",
                   },
                 },
               ],

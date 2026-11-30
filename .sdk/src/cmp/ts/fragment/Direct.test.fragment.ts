@@ -14,10 +14,13 @@ import {
   loadEnvLocal,
   maybeSkipControl,
   skipIfMissingIds,
+  liveMiss,
+  liveEmpty,
+  describeLive,
 } from '../../utility'
 
 
-loadEnvLocal(__dirname + '/../../../.env.local')
+loadEnvLocal(__dirname + '/../../../SDKREL/.env.local')
 
 
 describe('EntityNameDirect', async () => {

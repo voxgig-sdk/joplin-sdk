@@ -1,21 +1,21 @@
 
-import { cmp, Content } from '@voxgig/sdkgen'
+import { cmp, Content, directRoute, jsKey } from '@voxgig/sdkgen'
 
 
 const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
   const { target } = props
+  const dx = directRoute(props.ctx$.model)
 
   Content(`**TypeScript:**
 \`\`\`ts
 const result = await client.direct({
-  path: '/api/resource/{id}',
-  method: 'GET',
-  params: { id: 'example' },
+  path: '${dx.path}',
+  method: '${dx.method}',
+  params: { ${jsKey(dx.param)}: 'example' },
 })
-if (result instanceof Error) {
-  throw result
+if (result.ok) {
+  console.log(result.data)
 }
-console.log(result.data)
 \`\`\`
 
 `)

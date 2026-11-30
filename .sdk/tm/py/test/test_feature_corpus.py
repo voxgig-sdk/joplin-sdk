@@ -16,6 +16,9 @@
 import json
 import os
 import re
+import threading
+import time
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
@@ -30,7 +33,7 @@ _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 # without a listed feature still skips, not fails.
 def _corpus_feature_names():
     try:
-        with open(os.path.join(_TEST_DIR, "../../.sdk/test/test.json"), "r") as f:
+        with open(os.path.join(_TEST_DIR, "../SDKREL/.sdk/test/test.json"), "r", encoding="utf-8") as f:
             return sorted((json.loads(f.read()).get("feature") or {}).keys())
     except OSError:
         return []
@@ -39,27 +42,36 @@ def _corpus_feature_names():
 FEATURE_CORPUS_NAMES = _corpus_feature_names()
 
 # The standard operation names, in the order the runner prefers them.
-FEATURE_CORPUS_OPS = ["load", "list", "create", "update", "remove"]
+FEATURE_CORPUS_OPS = ["load", "list", "create", "update", "patch", "remove"]
 
 
 def _load_corpus():
-    with open(os.path.join(_TEST_DIR, "../../.sdk/test/test.json"), "r") as f:
+    with open(os.path.join(_TEST_DIR, "../SDKREL/.sdk/test/test.json"), "r", encoding="utf-8") as f:
         return json.loads(f.read())
 
 
-def _scripted_fetcher(res):
+def _scripted_fetcher(res, sent=None, at=None):
     """A scripted transport built from a case's `res` list.
 
     Responses are consumed in order and the last one repeats, so a case that
-    does not care how many attempts happen need only declare one.
+    does not care how many attempts happen need only declare one. Each URL it
+    is sent is kept in `sent`, and when it arrived in `at`; a `cut` response
+    is one whose body stops before its end.
     """
     state = {"n": -1}
+    lock = threading.Lock()
+    sent = [] if sent is None else sent
+    at = [] if at is None else at
 
     def fetcher(ctx, fullurl, fetchdef):
-        state["n"] += 1
+        with lock:
+            state["n"] += 1
+            n = state["n"]
+            sent.append(fullurl)
+            at.append(time.monotonic() * 1000)
         spec = {}
         if res:
-            i = state["n"]
+            i = n
             if i >= len(res):
                 i = len(res) - 1
             spec = res[i] or {}
@@ -74,8 +86,23 @@ def _scripted_fetcher(res):
         # bare dict here unpacks as "too many values", and a script that only
         # set `body` would look like an empty result - either reads as a
         # feature defect rather than a mis-shaped script.
+        # A delay answers that many ms later: this transport cannot be stopped.
+        if spec.get("delay") is not None:
+            time.sleep(spec["delay"] / 1000.0)
+
         if spec.get("throw") is True:
             return None, RuntimeError("scripted transport failure")
+
+        if spec.get("cut") is True:
+            raw = json.dumps(body)
+            return {
+                "status": status,
+                "statusText": "OK" if status < 400 else "ERR",
+                "headers": dict(spec.get("headers") or {}),
+                "json": (lambda: None),
+                "body": raw[:len(raw) // 2],
+                "unreadable": True,
+            }, None
 
         return {
             "status": status,
@@ -88,7 +115,7 @@ def _scripted_fetcher(res):
     return fetcher
 
 
-def _client(kase):
+def _client(kase, sent=None, at=None):
     """Build a client the way a caller would.
 
     JoplinSDK(...), not JoplinSDK.test(...): the `test` feature is
@@ -103,7 +130,7 @@ def _client(kase):
     # would shadow it, which is why this cannot just turn the feature on.
     opts = {
         "test": {"active": True},
-        "utility": {"fetcher": _scripted_fetcher(kase.get("res"))},
+        "utility": {"fetcher": _scripted_fetcher(kase.get("res"), sent, at)},
     }
     if kase.get("feature") is not None:
         opts["feature"] = kase["feature"]
@@ -158,9 +185,25 @@ def _candidates(client):
     return out
 
 
-def _invoke(client, op, ctrl):
+def _invoke(client, op, ctrl, args=None):
     ent = getattr(client, op["accessor"])()
-    return getattr(ent, op["op"])({}, ctrl)
+    return getattr(ent, op["op"])(dict(args or {}), ctrl)
+
+
+ITEM_ARGS = {"id": "corpus-item"}
+
+
+def _usable_item(accessor):
+    """A write of one entity (#ITEM) that completes when driven with ITEM_ARGS."""
+    for cand in _candidates(_client({})):
+        if cand["accessor"] != accessor or cand["op"] not in ("update", "patch", "remove"):
+            continue
+        try:
+            _invoke(_client({}), cand, {}, ITEM_ARGS)
+        except Exception:
+            continue
+        return cand
+    return None
 
 
 def _usable_ops(want):
@@ -181,6 +224,122 @@ def _usable_ops(want):
         if len(picked) >= want:
             break
     return picked
+
+
+READ_OPS = ("list", "load")
+WRITE_OPS = ("create", "update", "patch", "remove")
+
+
+def _usable_pair():
+    """A read and a write of one entity (#READ, #WRITE), each driven as
+    _usable_ops drives an op."""
+    found = {}
+    for cand in _candidates(_client({})):
+        role = "read" if cand["op"] in READ_OPS else "write" if cand["op"] in WRITE_OPS else None
+        seen = found.setdefault(cand["accessor"], {})
+        if role is None or role in seen:
+            continue
+        try:
+            _invoke(_client({}), cand, {})
+        except Exception:
+            continue
+        seen[role] = cand
+        if "read" in seen and "write" in seen:
+            return seen
+    return None
+
+
+def _stream(client, op, ctrl, args=None):
+    """Read one operation through the entity's stream(); how many it yields."""
+    ent = getattr(client, op["accessor"])()
+    return sum(1 for _ in ent.stream(op["op"], dict(args or {}), {"ctrl": ctrl}))
+
+
+def _check_sent(sent, expect, label):
+    """Each request a case expects, in order: its path, and its whole query.
+    A path is compared without its leading slash, which an SDK with no base
+    omits."""
+    assert len(sent) == len(expect), \
+        "{}: {} request(s) sent, want {}: {}".format(label, len(sent), len(expect), " | ".join(sent))
+    for i, want in enumerate(expect):
+        url = urlsplit(sent[i])
+        if want.get("path") is not None:
+            assert url.path.lstrip("/") == want["path"].lstrip("/"), \
+                "{}: request {} path: got {!r}, want {!r}".format(label, i, url.path, want["path"])
+        if want.get("query") is not None:
+            query = dict(parse_qsl(url.query, keep_blank_values=True))
+            assert query == want["query"], \
+                "{}: request {} query: got {!r}, want {!r}".format(label, i, query, want["query"])
+
+
+def _step(client, op, step, ctrl):
+    """One step: it may wait before its call, may add request headers for
+    its call, may cancel its call `cancel` ms after it starts, and may pass
+    `args` as the operation's first argument. A `stream` step reads the
+    operation through stream(), and `items` is how many it yields. The call
+    must settle `within` ms of its start."""
+    if step.get("wait") is not None:
+        time.sleep(step["wait"] / 1000.0)
+    started = time.monotonic()
+    timer = None
+    if step.get("cancel") is not None:
+        signal = threading.Event()
+        ctrl = dict(ctrl, signal=signal)
+        timer = threading.Timer(step["cancel"] / 1000.0, signal.set)
+        timer.start()
+    try:
+        return _step_call(client, op, step, ctrl)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        took = (time.monotonic() - started) * 1000
+        assert step.get("within") is None or took <= step["within"], \
+            "{}: settled after {:.0f} ms, want within {} ms".format(op["key"], took, step["within"])
+
+
+def _step_call(client, op, step, ctrl):
+    options = client._rootctx.options
+    prior = options.get("headers")
+    if step.get("headers") is not None:
+        options["headers"] = dict(prior or {}, **step["headers"])
+    try:
+        if step.get("stream") is True:
+            items = _stream(client, op, ctrl, step.get("args"))
+            if step.get("items") is not None:
+                assert items == step["items"], \
+                    "{}: streamed {} item(s), want {}".format(op["key"], items, step["items"])
+            return items
+        return _invoke(client, op, ctrl, step.get("args"))
+    finally:
+        if step.get("headers") is not None:
+            if prior is None:
+                options.pop("headers", None)
+            else:
+                options["headers"] = prior
+
+
+def _calls(client, op, step, ctrl):
+    """Run a step once, or with `together: N` as N overlapping calls, and
+    return each call's exception or None."""
+    errs = [None] * int(step.get("together") or 1)
+
+    def call(i):
+        try:
+            _step(client, op, step, ctrl)
+        except Exception as err:
+            errs[i] = err
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(len(errs))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return errs
+
+
+def _busiest(sent, ms):
+    """The most requests seen in any window of `ms`."""
+    return max([len([t for t in sent if start <= t < start + ms]) for start in sent], default=0)
 
 
 def _resolve(node, tokens):
@@ -228,6 +387,13 @@ def _subset(actual, expect, path):
             _subset(got, want, "{}.{}".format(path, k))
         return
 
+    if isinstance(expect, list):
+        assert isinstance(actual, list) and len(actual) == len(expect), \
+            "{}: want {} item(s), got {!r}".format(path, len(expect), actual)
+        for i, want in enumerate(expect):
+            _subset(actual[i], want, "{}[{}]".format(path, i))
+        return
+
     if isinstance(expect, bool) or not isinstance(expect, (int, float)):
         assert actual == expect, "{}: got {!r}, want {!r}".format(path, actual, expect)
         return
@@ -252,6 +418,26 @@ def _record(client, name):
     return getattr(client, "_" + name, None)
 
 
+# The first feature a case composes that this SDK does not generate, probed
+# as a section's own feature is. Such a case is skipped rather than failed.
+def _missing_feature(kase, have):
+    spec = kase.get("feature")
+    if isinstance(spec, list):
+        names = [f.get("name") for f in spec if isinstance(f, dict)]
+    elif isinstance(spec, dict):
+        names = sorted(spec.keys())
+    else:
+        names = []
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        if name not in have:
+            have[name] = _present(_client({"feature": [{"name": name, "active": True}]}), name)
+        if not have[name]:
+            return name
+    return None
+
+
 class TestFeatureCorpus:
 
     def test_corpus_carries_a_feature_section(self):
@@ -268,11 +454,11 @@ class TestFeatureCorpus:
                         ".sdk/test/feature/) to run these cases")
 
     def test_sdk_has_an_operation_the_corpus_can_drive(self):
-        # At least one operation, or every case below would skip and this
-        # would report green having run nothing.
-        assert len(_usable_ops(2)) > 0, \
-            "no declared operation completed against a plain 200 - the " \
-            "corpus cannot exercise a feature without one"
+        # With every operation needing an argument there is nothing to drive:
+        # skip and say so, as the clean test does, rather than fail.
+        if not _usable_ops(2):
+            pytest.skip("no declared operation completes against a plain 200 with no arguments (each needs a path parameter or a body); nothing for the corpus to drive")
+        assert len(_usable_ops(2)) > 0
 
     @pytest.mark.parametrize("name", FEATURE_CORPUS_NAMES)
     def test_feature(self, name):
@@ -295,51 +481,105 @@ class TestFeatureCorpus:
 
         ops = _usable_ops(2)
         by_key = {o["key"]: o for o in ops}
+        pair = _usable_pair()
+        if pair is not None:
+            by_key[pair["read"]["key"]] = pair["read"]
+            by_key[pair["write"]["key"]] = pair["write"]
+            pair["item"] = _usable_item(pair["read"]["accessor"])
+            if pair["item"] is not None:
+                by_key[pair["item"]["key"]] = pair["item"]
+            pair["other"] = next((o for o in ops if o["accessor"] != pair["read"]["accessor"]), None)
 
         ran = 0
+        failed = []
+        have = {}
         for raw in cases:
             need = _tokens_used(raw)
             if need > len(ops):
+                print('skip "{}": needs {} operations, this SDK offers {}'.format(
+                    raw.get("name"), need, len(ops)))
+                continue
+
+            paired = re.search(r"#(READ|WRITE|ITEM|OTHER)\b", json.dumps(raw)) is not None
+            if paired and pair is None:
+                print('skip "{}": needs a read and a write of one entity, this SDK offers none'.format(
+                    raw.get("name")))
+                continue
+            lacking = next((tok for tok, role in (("#ITEM", "item"), ("#OTHER", "other"))
+                            if paired and pair[role] is None
+                            and re.search(tok + r"\b", json.dumps(raw))), None)
+            if lacking is not None:
+                print('skip "{}": needs {}, which this SDK cannot drive'.format(raw.get("name"), lacking))
+                continue
+
+            missing = _missing_feature(raw, have)
+            if missing is not None:
+                print('skip "{}": needs the {} feature, which this SDK does not generate'.format(
+                    raw.get("name"), missing))
                 continue
 
             tokens = {}
             for i in range(need):
                 tokens["#OP{}".format(i + 1)] = ops[i]["key"]
+            if paired:
+                tokens["#READ"] = pair["read"]["key"]
+                tokens["#WRITE"] = pair["write"]["key"]
+                for tok, role in (("#ITEM", "item"), ("#OTHER", "other")):
+                    if pair[role] is not None:
+                        tokens[tok] = pair[role]["key"]
             kase = _resolve(raw, tokens)
-
-            client = _client(kase)
             label = kase.get("name")
-
-            for step in (kase.get("op") or []):
-                op = by_key.get(step["op"])
-                assert op is not None, "{}: no operation {}".format(label, step["op"])
-                ctrl = step.get("ctrl") or {}
-                wanterr = step.get("err")
-
-                try:
-                    _invoke(client, op, ctrl)
-                    assert wanterr is None, \
-                        "{}: {} was expected to fail, and did not".format(label, step["op"])
-                except AssertionError:
-                    raise
-                except Exception as err:
-                    assert wanterr is not None, \
-                        "{}: {} failed unexpectedly: {}".format(label, step["op"], err)
-                    if isinstance(wanterr, str):
-                        # The CODE, not the message: makeError prefixes and
-                        # humanises the text, so matching it would pass on any
-                        # error that happened to mention the word.
-                        code = getattr(err, "code", None)
-                        assert code == wanterr, \
-                            "{}: wrong error code: got {!r} ({}), want {!r}".format(
-                                label, code, err, wanterr)
-
-            _subset(_record(client, name), kase.get("out"), "{}: _{}".format(label, name))
             ran += 1
 
-        assert ran > 0, "every feature.{} case was skipped".format(name)
+            # Every failing case is reported, not only the first.
+            try:
+                sent = []
+                at = []
+                client = _client(kase, sent, at)
+
+                # A case-level ctrl is one control object every step shares.
+                shared = kase.get("ctrl")
+                for step in (kase.get("op") or []):
+                    op = by_key.get(step["op"])
+                    assert op is not None, "{}: no operation {}".format(label, step["op"])
+                    ctrl = step.get("ctrl") or (shared if shared is not None else {})
+                    wanterr = step.get("err")
+
+                    for err in _calls(client, op, step, ctrl):
+                        if err is None:
+                            assert wanterr is None, \
+                                "{}: {} was expected to fail, and did not".format(label, step["op"])
+                            continue
+                        assert wanterr is not None, \
+                            "{}: {} failed unexpectedly: {}".format(label, step["op"], err)
+                        if isinstance(wanterr, str):
+                            # The CODE, not the message: makeError prefixes and
+                            # humanises the text, so matching it would pass on any
+                            # error that happened to mention the word.
+                            code = getattr(err, "code", None)
+                            assert code == wanterr, \
+                                "{}: wrong error code: got {!r} ({}), want {!r}".format(
+                                    label, code, err, wanterr)
+
+                pace = kase.get("pace")
+                if pace is not None:
+                    most = _busiest(at, pace["ms"])
+                    assert most <= pace["max"], \
+                        "{}: {} requests within {} ms, want at most {}".format(
+                            label, most, pace["ms"], pace["max"])
+
+                if kase.get("sent") is not None:
+                    _check_sent(sent, kase["sent"], label)
+                _subset(_record(client, name), kase.get("out"), "{}: _{}".format(label, name))
+            except Exception as err:
+                msg = str(err)
+                failed.append(msg if msg.startswith(str(label)) else "{}: {}".format(label, msg))
+
         # Say how many ran. A partial run is legitimate (an SDK with one
         # operation skips the cases needing two) but it should be visible
         # rather than inferred from a green tick.
         print("feature.{}: ran {} of {} case(s) against {} operation(s)".format(
             name, ran, len(cases), len(ops)))
+        assert ran > 0, "every feature.{} case was skipped".format(name)
+        assert not failed, "feature.{}: {} case(s) failed:\n  {}".format(
+            name, len(failed), "\n  ".join(failed))

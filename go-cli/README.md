@@ -3,8 +3,8 @@
 boru-driven command-line client **and** interactive REPL for the Joplin
 SDK. Each command line is parsed as a single [boru](https://github.com/boru-lang/boru)
 expression and evaluated against the live API; run it with no arguments to drop
-into a REPL. Built on `github.com/boru-lang/boru/eng/go` and the sibling Go SDK
-at `../go`.
+into a REPL. Built on `github.com/boru-lang/boru/eng/go` and
+the sibling Go SDK at `../go`.
 
 ## Examples
 
@@ -16,13 +16,12 @@ make build
 ./joplin-cli --help
 
 # 3. Provide credentials once, via the environment
-export JOPLIN_APIKEY=sk_live_xxx
+export JOPLIN_APIKEY=apikey_xxx
 
 # 4. Each command line is ONE boru expression, run against the API:
 ./joplin-cli list folder
-./joplin-cli load 1 folder            # {id:1} shorthand
-./joplin-cli load '{id:1}' folder       # explicit match map
-./joplin-cli update '{name:"x"}' folder
+./joplin-cli load '{id:"example_id"}' folder
+./joplin-cli update '{id:"example",created_time:1}' folder
 ./joplin-cli list note
 
 # 5. Override the API base URL for a single call
@@ -49,7 +48,7 @@ joplin> /quit
 2. **Set your API key** (read from the environment):
 
    ```sh
-   export JOPLIN_APIKEY=sk_live_xxx
+   export JOPLIN_APIKEY=apikey_xxx
    ```
 
 3. **Run a query.** Evaluate an boru expression against the API (or run with no
@@ -78,17 +77,15 @@ it is auto-quoted as an boru atom, so no quotes are needed.
 ### Load a single record
 
 ```sh
-./joplin-cli load 1 folder          # scalar shorthand for {id:1}
-./joplin-cli load '{id:1}' folder     # explicit match map
+./joplin-cli load '{id:"example_id"}' folder
 ```
 
-The query is either a **scalar** (`1`, treated as `{id:1}`) or a **match map**
-(`{id:1}`, `{slug:"acme"}`). Quote the map so your shell passes it through intact.
+The query is a **match map** naming the record (`{id:"example_id"}`). Quote the map so your shell passes it through intact.
 
 ### Update a record
 
 ```sh
-./joplin-cli update '{id:1,name:"new"}' folder
+./joplin-cli update '{id:"example",created_time:1}' folder
 ```
 
 The match map carries both the selector and the new field values; the updated
@@ -99,7 +96,7 @@ record is printed back.
 Configuration is read from the environment — nothing is written to disk:
 
 ```sh
-export JOPLIN_APIKEY=sk_live_xxx            # API key
+export JOPLIN_APIKEY=apikey_xxx             # API key
 export JOPLIN_BASE=https://api.example.com  # optional: override the API base URL
 ./joplin-cli list folder
 ```
@@ -127,8 +124,19 @@ make build-all   # linux/darwin/windows x amd64/arm64, under dist/<os>-<arch>/
 
 ### Discover the available entities
 
-`/help` in the REPL prints the full entity list, or see [Entities](#entities)
-below — this SDK exposes 3 entities.
+`/help` in the REPL lists the entities a word runs on, as [Entities](#entities)
+below does — this SDK exposes 3 entities.
+
+### Install with go install
+
+Once this module's release tag is on its repository, Go builds and installs the
+binary without a clone:
+
+```sh
+go install github.com/voxgig-sdk/joplin-sdk/go-cli@latest   # -> $(go env GOPATH)/bin/go-cli
+```
+
+The binary takes the module's last path element as its name, `go-cli`.
 
 ## Reference
 
@@ -143,8 +151,8 @@ The CLI registers these boru words, each bound to the SDK:
 | `update` | `update <query> <entity>`                     | Update a record, return it     |
 
 - `<entity>` is a bareword, auto-quoted as an boru atom (e.g. `folder`).
-- `<query>` is either a **Map** (`{id:1}`) or a **Scalar** (`1`, treated as
-  `{id:1}`). A scalar is always wrapped as `{id:<value>}`.
+- `<query>` is either a **Map** naming the record, or a **Scalar**, which is
+  always wrapped as `{id:<value>}`.
 
 ### Environment variables
 
@@ -183,9 +191,13 @@ Meta-commands use the `/` prefix (everything else on a line is evaluated as boru
 
 ### Entities
 
-The 3 entities this SDK exposes (any is valid as `<entity>`):
+The entities a word runs on, each with its words:
 
-folder note tag
+| Entity | Words |
+|--------|-------|
+| `folder` | `list`, `load`, `update` |
+| `note` | `list`, `load`, `update` |
+| `tag` | `list`, `load`, `update` |
 
 ## Explanation
 
@@ -204,6 +216,15 @@ boru registry, and `words.go` registers `list` / `load` / `update` as native
 words that dispatch on the entity atom and call the sibling Go SDK at `../go`.
 Results are unwrapped from their `Entity` wrappers to plain data before being
 printed.
+
+### How the SDK is resolved
+
+`go.mod` requires `github.com/voxgig-sdk/joplin-sdk/go` at `v0.0.1`, the SDK's own release
+tag, with no `replace`, so `go install` and the Go module proxy can resolve it.
+`make build` first writes a `go.work`, which git ignores, that replaces the SDK
+with the sibling Go SDK at `../go`, so a local build reads the SDK
+checkout instead of the release. The release tag of this module is cut
+only once the SDK's own `v0.0.1` tag is on the repository.
 
 ### Output format
 

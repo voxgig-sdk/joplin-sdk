@@ -19,6 +19,41 @@ function TestFeature.new()
 end
 
 
+-- The key a list's response transform
+-- {"`$EACH`", "body", {["`$MERGE`"] = "`.<key>`"}} reads each item's record under.
+local function item_envelope_key(restf)
+  if type(restf) ~= "table" or #restf ~= 3 or restf[1] ~= "`$EACH`" or restf[2] ~= "body" then
+    return nil
+  end
+  local child = restf[3]
+  local merge = type(child) == "table" and child["`$MERGE`"] or nil
+  if type(merge) ~= "string" then
+    return nil
+  end
+  return string.match(merge, "^`%.([^.`$]+)`$")
+end
+
+-- The record the mock keeps: the request data without `$body`, which only the
+-- wire carries.
+local function record(reqdata)
+  if type(reqdata) ~= "table" then return reqdata end
+  local out = {}
+  for k, v in pairs(reqdata) do
+    if k ~= "$body" then out[k] = v end
+  end
+  return out
+end
+
+-- The entity's declared identity field (`entity.id.field`), where it names
+-- one other than the `id` every record already carries.
+local function declared_id_field(config, entity_name)
+  local field = vs.getpath(config, { "entity", entity_name, "id", "field" })
+  if type(field) == "string" and field ~= "" and field ~= "id" then
+    return field
+  end
+  return nil
+end
+
 function TestFeature:init(ctx, options)
   self.client = ctx.client
   self.options = options
@@ -34,6 +69,10 @@ function TestFeature:init(ctx, options)
   vs.walk(entity, function(key, val, parent, path)
     if #path == 2 and type(val) == "table" and key ~= nil then
       val["id"] = key
+      local id_field = declared_id_field(ctx.config, path[1])
+      if id_field ~= nil then
+        val[id_field] = key
+      end
     end
     return val
   end)
@@ -58,6 +97,14 @@ function TestFeature:init(ctx, options)
         return data
       end
       local restf = transform.res
+      local key = item_envelope_key(restf)
+      if key ~= nil and type(data) == "table" then
+        local out = setmetatable({}, getmetatable(data))
+        for i, item in ipairs(data) do
+          out[i] = { [key] = item }
+        end
+        return out
+      end
       if type(restf) ~= "string" then
         return data
       end
@@ -100,27 +147,8 @@ function TestFeature:init(ctx, options)
       entmap = {}
     end
 
-    -- For single-entity ops (load, remove) with an empty explicit match, fall
-    -- back to the id the entity client already knows from a prior create/load
-    -- (in fctx.match / fctx.data). Mirrors the TS mock where param() resolves
-    -- the id from that accumulated state.
-    local function resolve_match(explicit)
-      if type(explicit) == "table" and next(explicit) ~= nil then
-        return explicit
-      end
-      local function id_of(src)
-        if src == nil then return nil end
-        local v = vs.getprop(src, "id")
-        if v ~= nil and v ~= "__UNDEFINED__" then return v end
-        return nil
-      end
-      local v = id_of(fctx.match) or id_of(fctx.data)
-      if v ~= nil then return { id = v } end
-      return {}
-    end
-
     if op.name == "load" then
-      local args = test_self:build_args(fctx, op, resolve_match(fctx.reqmatch))
+      local args = test_self:build_args(fctx, op, fctx.reqmatch)
       local found = vs.select(entmap, args)
       local ent = vs.getelem(found, 0)
       if ent == nil then
@@ -144,27 +172,8 @@ function TestFeature:init(ctx, options)
       local out = vs.clone(found)
       return respond(200, out, nil)
 
-    elseif op.name == "update" then
-      -- Match the existing entity by id only (or its alias). reqdata also
-      -- contains the new field values, which would otherwise cause select
-      -- to filter out the entity we want to update. When reqdata has no id,
-      -- fall back to the id the entity client carries from a prior
-      -- create/load (in fctx.match / fctx.data), mirroring the TS mock
-      -- where param(ctx,'id') resolves from accumulated state.
-      local update_match = {}
-      if type(fctx.reqdata) == "table" then
-        if fctx.reqdata["id"] ~= nil then update_match["id"] = fctx.reqdata["id"] end
-        if op.alias_map ~= nil then
-          local alias_id = vs.getprop(op.alias_map, "id")
-          if alias_id ~= nil and fctx.reqdata[alias_id] ~= nil then
-            update_match[alias_id] = fctx.reqdata[alias_id]
-          end
-        end
-      end
-      if next(update_match) == nil then
-        update_match = resolve_match({})
-      end
-      local args = test_self:build_args(fctx, op, update_match)
+    elseif op.name == "update" or op.name == "patch" then
+      local args = test_self:build_args(fctx, op, record(fctx.reqdata))
       local found = vs.select(entmap, args)
       local ent = vs.getelem(found, 0)
       if ent == nil then
@@ -172,14 +181,14 @@ function TestFeature:init(ctx, options)
         return respond(404, nil, { statusText = "Not found" })
       end
       if type(ent) == "table" and type(fctx.reqdata) == "table" then
-        vs.merge({ ent, fctx.reqdata })
+        vs.merge({ ent, record(fctx.reqdata) })
       end
       vs.delprop(ent, "$KEY")
       local out = vs.clone(ent)
       return respond(200, out, nil)
 
     elseif op.name == "remove" then
-      local args = test_self:build_args(fctx, op, resolve_match(fctx.reqmatch))
+      local args = test_self:build_args(fctx, op, fctx.reqmatch)
       local found = vs.select(entmap, args)
       local ent = vs.getelem(found, 0)
       -- Remove only the first matched entity. If nothing matches,
@@ -199,9 +208,13 @@ function TestFeature:init(ctx, options)
           math.random(0, 0xFFFF), math.random(0, 0xFFFF))
       end
 
-      local ent = vs.clone(fctx.reqdata)
+      local ent = vs.clone(record(fctx.reqdata))
       if type(ent) == "table" then
         ent["id"] = id
+        local id_field = declared_id_field(fctx.config, op.entity)
+        if id_field ~= nil and ent[id_field] == nil then
+          ent[id_field] = id
+        end
         if type(id) == "string" then
           entmap[id] = ent
         end
@@ -256,17 +269,8 @@ function TestFeature:make_netsim(net, inner)
     return min + math.floor((max - min) / 2)
   end
 
-  local function sleep(ms)
-    if ms == nil or ms <= 0 then
-      return
-    end
-    if type(net["sleep"]) == "function" then
-      net["sleep"](ms)
-      return
-    end
-    -- Portable stdlib-only wait: spin on the CPU clock.
-    local target = os.clock() + (ms / 1000)
-    while os.clock() < target do end
+  local function sleep(ms, fetchdef)
+    return test_self:_wait(ms, net["sleep"], fetchdef)
   end
 
   return function(fctx, fullurl, fetchdef)
@@ -274,19 +278,25 @@ function TestFeature:make_netsim(net, inner)
     local call = test_self._netcalls
 
     if net["offline"] == true then
-      sleep(pick_latency())
+      if sleep(pick_latency(), fetchdef) then
+        return nil, test_self:_aborted(fctx)
+      end
       return nil, fctx:make_error("netsim_offline",
         'Simulated network offline (URL was: "' .. fullurl .. '")')
     end
 
     if call <= math.floor(tonumber(net["errorTimes"]) or 0) then
-      sleep(pick_latency())
+      if sleep(pick_latency(), fetchdef) then
+        return nil, test_self:_aborted(fctx)
+      end
       return nil, fctx:make_error("netsim_conn",
         "Simulated connection error (call " .. call .. ")")
     end
 
     if call <= math.floor(tonumber(net["failTimes"]) or 0) then
-      sleep(pick_latency())
+      if sleep(pick_latency(), fetchdef) then
+        return nil, test_self:_aborted(fctx)
+      end
       local status = net["failStatus"] == nil and 503 or net["failStatus"]
       return {
         status = status,
@@ -297,7 +307,9 @@ function TestFeature:make_netsim(net, inner)
       }, nil
     end
 
-    sleep(pick_latency())
+    if sleep(pick_latency(), fetchdef) then
+      return nil, test_self:_aborted(fctx)
+    end
     return inner(fctx, fullurl, fetchdef)
   end
 end
@@ -331,6 +343,12 @@ local function pick_point(points)
   return point
 end
 
+local function held(src, key)
+  if src == nil then return false end
+  local v = vs.getprop(src, key)
+  return v ~= nil and v ~= "__UNDEFINED__"
+end
+
 function TestFeature:build_args(ctx, op, args)
   local opname = op.name
 
@@ -349,29 +367,59 @@ function TestFeature:build_args(ctx, op, args)
   local qand = {}
   local q = { ["`$AND`"] = qand }
 
+  local ename = ctx.entity:get_name()
+  local idfrom = vs.getpath(ctx.config, "entity." .. ename .. ".id.from")
+
+  local names = {}
   if args ~= nil then
-    local keys = vs.keysof(args)
-    if keys ~= nil then
-      for _, key in ipairs(keys) do
-        local is_id = (key == "id")
-        local is_reqd = not vs.isempty(vs.select(reqd_from_params, key))
-          or not vs.isempty(vs.select(reqd_from_query, key))
+    for _, key in ipairs(vs.keysof(args) or {}) do table.insert(names, key) end
+  end
 
-        if is_id or is_reqd then
-          local v = ctx.utility.param(ctx, key)
-          local ka = nil
-          if op.alias ~= nil then
-            ka = vs.getprop(op.alias, key)
-          end
-
-          local qor = { { [key] = v } }
-          if ka ~= nil and type(ka) == "string" then
-            table.insert(qor, { [ka] = v })
-          end
-
-          table.insert(qand, { ["`$OR`"] = qor })
-        end
+  -- With no id in the call, the entity's held id (or composite parts) stands in.
+  if not held(args, "id") then
+    local parts = vs.getpath(ctx.config, "entity." .. ename .. ".id.parts")
+    if not vs.islist(parts) then
+      parts = (opname == "list") and {} or { "id" }
+    end
+    for _, part in ipairs(parts) do
+      local pname = tostring(part)
+      local seen = false
+      for _, n in ipairs(names) do seen = seen or n == pname end
+      if not seen and (held(ctx.match, pname) or held(ctx.data, pname)) then
+        table.insert(names, pname)
       end
+    end
+  end
+
+  for _, key in ipairs(names) do
+    local is_id = (key == "id")
+    local is_reqd = not vs.isempty(vs.select(reqd_from_params, key))
+      or not vs.isempty(vs.select(reqd_from_query, key))
+
+    if is_id or is_reqd then
+      local v = ctx.utility.param(ctx, key)
+      local ka = nil
+      if op.alias ~= nil then
+        ka = vs.getprop(op.alias, key)
+      end
+
+      local qor = { { [key] = v } }
+      if ka ~= nil and type(ka) == "string" then
+        table.insert(qor, { [ka] = v })
+      end
+
+      -- An alternative, never a replacement: a seed keeping the parameter
+      -- flat is still found.
+      local kf = idfrom ~= nil and vs.getprop(idfrom, key) or nil
+      if type(kf) == "string" and kf ~= key then
+        local segs = {}
+        for seg in string.gmatch(kf, "[^.]+") do table.insert(segs, seg) end
+        local nest = v
+        for i = #segs, 1, -1 do nest = { [segs[i]] = nest } end
+        table.insert(qor, nest)
+      end
+
+      table.insert(qand, { ["`$OR`"] = qor })
     end
   end
 

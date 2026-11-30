@@ -1,6 +1,7 @@
 package utility
 
 import (
+	"regexp"
 	"strings"
 
 	vs "github.com/voxgig-sdk/joplin-sdk/go/utility/struct"
@@ -44,6 +45,49 @@ func ownPoint(points []map[string]any) map[string]any {
 	return best
 }
 
+var pathParamRe = regexp.MustCompile(`^\{([^{}/]+)\}$`)
+
+// The path parameters of a point that neither the call nor the entity gives
+// a value for, looked up as prepareParamsUtil looks them up.
+func unfilledParams(ctx *core.Context, point map[string]any) []string {
+	missing := []string{}
+	parts, _ := vs.GetProp(point, "parts").([]any)
+	for _, part := range parts {
+		text, _ := part.(string)
+		found := pathParamRe.FindStringSubmatch(text)
+		if nil == found {
+			continue
+		}
+		if nil == paramValue(ctx, point, found[1]) {
+			missing = append(missing, found[1])
+		}
+	}
+	return missing
+}
+
+// The fields the points' select.exist lists that neither the call nor the
+// entity holds, each named once.
+func absentFields(reqselector, selector map[string]any, points []map[string]any) []string {
+	missing := []string{}
+	for _, cand := range points {
+		exist, _ := vs.GetProp(vs.GetProp(cand, "select"), "exist").([]any)
+		for _, ek := range exist {
+			key, _ := ek.(string)
+			if nil != vs.GetProp(reqselector, key) || nil != vs.GetProp(selector, key) {
+				continue
+			}
+			seen := false
+			for _, m := range missing {
+				seen = seen || m == key
+			}
+			if !seen {
+				missing = append(missing, key)
+			}
+		}
+	}
+	return missing
+}
+
 func makePointUtil(ctx *core.Context) (map[string]any, error) {
 	if ctx.Out["point"] != nil {
 		// A PrePoint feature hook (e.g. rbac) may short-circuit the
@@ -61,8 +105,9 @@ func makePointUtil(ctx *core.Context) (map[string]any, error) {
 	op := ctx.Op
 	options := ctx.Options
 
-	allowOp, _ := vs.GetPath(options, []any{"allow", "op"}).(string)
-	if !strings.Contains(allowOp, op.Name) {
+	allowOpVal := vs.GetPath(options, []any{"allow", "op"})
+	allowOp, _ := allowOpVal.(string)
+	if !core.Allowed(allowOpVal, op.Name) {
 		return nil, ctx.MakeError("point_op_allow",
 			"Operation \""+op.Name+
 				"\" not allowed by SDK option allow.op value: \""+allowOp+"\"")
@@ -73,20 +118,24 @@ func makePointUtil(ctx *core.Context) (map[string]any, error) {
 			"Operation \""+op.Name+"\" has no endpoint definitions.")
 	}
 
-	if len(op.Points) == 1 {
+	var reqselector map[string]any
+	var selector map[string]any
+
+	if op.Input == "data" {
+		reqselector = ctx.Reqdata
+		selector = ctx.Data
+	} else {
+		reqselector = ctx.Reqmatch
+		selector = ctx.Match
+	}
+
+	// A lone point still needs the call's action to agree with its own; the
+	// selection below refuses a mismatch either way.
+	if len(op.Points) == 1 &&
+		vs.GetProp(reqselector, "$action") ==
+			vs.GetProp(vs.GetProp(op.Points[0], "select"), "$action") {
 		ctx.Point = op.Points[0]
 	} else {
-		var reqselector map[string]any
-		var selector map[string]any
-
-		if op.Input == "data" {
-			reqselector = ctx.Reqdata
-			selector = ctx.Data
-		} else {
-			reqselector = ctx.Reqmatch
-			selector = ctx.Match
-		}
-
 		var point map[string]any
 		matched := false
 		for i := 0; i < len(op.Points); i++ {
@@ -130,13 +179,53 @@ func makePointUtil(ctx *core.Context) (map[string]any, error) {
 		// than whichever point came last.
 		if !matched {
 			if reqselector != nil && vs.GetProp(reqselector, "$action") != nil {
-				return nil, ctx.MakeError("point_action_invalid",
-					"Operation \""+op.Name+
-						"\" action \""+vs.Stringify(vs.GetProp(reqselector, "$action"))+
-						"\" is not valid.")
+				action := vs.GetProp(reqselector, "$action")
+				acting := []map[string]any{}
+				for _, cand := range op.Points {
+					if action == vs.GetProp(vs.GetProp(cand, "select"), "$action") {
+						acting = append(acting, cand)
+					}
+				}
+				if 0 == len(acting) {
+					return nil, ctx.MakeError("point_action_invalid",
+						"Operation \""+op.Name+
+							"\" action \""+vs.Stringify(action)+
+							"\" is not valid.")
+				}
+				return nil, ctx.MakeError("point_no_match",
+					"Operation \""+op.Name+"\" action \""+vs.Stringify(action)+
+						"\" has no endpoint whose required fields are all given (missing: "+
+						strings.Join(absentFields(reqselector, selector, acting), ", ")+").")
 			}
 
-			point = ownPoint(op.Points)
+			// A call without an action falls back to a point without one, as
+			// generation does, and only to a route the call can fill.
+			plain := []map[string]any{}
+			for _, cand := range op.Points {
+				if nil == vs.GetProp(vs.GetProp(cand, "select"), "$action") {
+					plain = append(plain, cand)
+				}
+			}
+			if 0 == len(plain) {
+				return nil, ctx.MakeError("point_action_required",
+					"Operation \""+op.Name+
+						"\" has only action endpoints; pass $action to choose one.")
+			}
+			fillable := []map[string]any{}
+			for _, cand := range plain {
+				if 0 == len(unfilledParams(ctx, cand)) {
+					fillable = append(fillable, cand)
+				}
+			}
+
+			if 0 == len(fillable) {
+				return nil, ctx.MakeError("point_no_match",
+					"Operation \""+op.Name+
+						"\" has no endpoint whose path parameters are all given (missing: "+
+						strings.Join(unfilledParams(ctx, ownPoint(plain)), ", ")+").")
+			}
+
+			point = ownPoint(fillable)
 		}
 
 		if reqselector != nil {

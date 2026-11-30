@@ -5,9 +5,9 @@ module JoplinUtilities
     fname = f.get_name
     fopts = {}
     if ctx.options
-      feature_opts = VoxgigStruct.getprop(ctx.options, "feature")
+      feature_opts = JoplinStruct.getprop(ctx.options, "feature")
       if feature_opts.is_a?(Hash)
-        fo = VoxgigStruct.getprop(feature_opts, fname)
+        fo = JoplinStruct.getprop(feature_opts, fname)
         fopts = fo if fo.is_a?(Hash)
       end
     end

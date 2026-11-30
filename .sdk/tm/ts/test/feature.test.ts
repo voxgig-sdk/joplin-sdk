@@ -6,7 +6,9 @@
 
 import { test, describe } from 'node:test'
 import { strictEqual, ok, deepStrictEqual } from 'node:assert'
+import { getEventListeners } from 'node:events'
 
+import { JoplinSDK } from '..'
 import { hasFeature, makeClient, makeClock, makeResponse } from './feature/harness'
 
 
@@ -18,6 +20,23 @@ function recordingServer(reply?: (n: number, fetchdef: any) => any) {
     return makeResponse(200, { ok: true, n: calls.length })
   }
   return { server, calls }
+}
+
+
+// Answers after `ms` unless the request's signal aborts first, when it rejects
+// with the signal's reason, as fetch does.
+function slowServer(ms: number) {
+  return (_ctx: any, _url: string, fetchdef: any) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(makeResponse(200, { ok: true })), ms)
+    const signal = fetchdef.signal
+    if (null == signal) return
+    const abort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    if (signal.aborted) return abort()
+    signal.addEventListener('abort', abort, { once: true })
+  })
 }
 
 
@@ -259,6 +278,23 @@ describe('feature', () => {
       await h.op({ op: 'load', path: '/a' }) // miss again
       strictEqual(rec.calls.length, 3)
     })
+
+    test('a body that declares another type than JSON passes by, unread', async () => {
+      const sent: any[] = []
+      const rec = recordingServer((_n) => {
+        const res = makeResponse(200, undefined, { 'content-type': 'audio/wav' })
+        res.text = async () => 'RIFF'
+        sent.push(res)
+        return res
+      })
+      const h = makeClient({ features: [{ name: 'cache' }], server: rec.server })
+      const a = await h.op({ op: 'load', path: '/w/1/audio' })
+      const b = await h.op({ op: 'load', path: '/w/1/audio' })
+      strictEqual(rec.calls.length, 2, 'the body was stored')
+      strictEqual(a.ctx.response, sent[0], 'the cache handed on a copy it had read')
+      strictEqual(b.ctx.response, sent[1])
+      strictEqual(h.client._cache.bypass, 2)
+    })
   })
 
 
@@ -343,6 +379,17 @@ describe('feature', () => {
       strictEqual(m.total.err, 1)
       strictEqual(m.ops['widget.load'].count, 2)
     })
+
+    test('the sink gets the counters once per operation', async () => {
+      const seen: any[] = []
+      const h = makeClient({ features: [
+        { name: 'metrics', options: { sink: (m: any) => seen.push(m) } },
+      ] })
+      await h.op({ op: 'load' })
+      await h.op({ op: 'list' })
+      deepStrictEqual(seen.map((m) => m.total.count), [1, 2])
+      strictEqual(seen[1].ops['widget.list'].count, 1)
+    })
   })
 
 
@@ -384,7 +431,7 @@ describe('feature', () => {
       const entries = h.client._debug.entries
       strictEqual(entries.length, 1) // ring buffer capped at max
       strictEqual(seen.length, 2)
-      strictEqual(seen[0].headers.authorization, '<redacted>')
+      strictEqual(seen[0].headers.authorization, '[redacted]')
     })
 
     test('captures failures', { skip: skipWithout('netsim') }, async () => {
@@ -417,6 +464,23 @@ describe('feature', () => {
       strictEqual(sink.length, 2)
     })
   })
+
+
+  // --- one call, one id -----------------------------------------------------
+  if (hasFeature('telemetry') && hasFeature('debug') && hasFeature('audit')) {
+    test('telemetry, debug and audit carry one call\'s context id', async () => {
+      const h = makeClient({ features: [{ name: 'telemetry' }, { name: 'debug' }, { name: 'audit' }] })
+      await h.op({ op: 'load' })
+      await h.op({ op: 'list' })
+      const ids = (recs: any[]) => recs.map((rec: any) => rec.correlationId)
+      const calls = ids(h.client._audit.records)
+      strictEqual(calls.length, 2)
+      ok(calls.every((id: any) => 'string' === typeof id && '' !== id), JSON.stringify(calls))
+      ok(calls[0] !== calls[1])
+      deepStrictEqual(ids(h.client._telemetry.spans), calls)
+      deepStrictEqual(ids(h.client._debug.entries), calls)
+    })
+  }
 
 
   // --- clienttrack ----------------------------------------------------------
@@ -517,6 +581,13 @@ describe('feature', () => {
       const h = makeClient({ features: [{ name: 'proxy', options: { url: 'http://proxy:8080', noProxy: ['api.test'] } }], server: rec.server, base: 'http://api.test' })
       await h.op({ op: 'load' })
       strictEqual(rec.calls[0].fetchdef.proxy, undefined)
+    })
+
+    test('masks the credentials in the URL it reports', async () => {
+      const h = makeClient({ features: [{ name: 'proxy', options: { url: 'http://pxuser:pxs3cret@proxy:8080' } }] })
+      await h.op({ op: 'load' })
+      strictEqual(h.client._proxy.url.includes('pxs3cret'), false)
+      strictEqual(h.client._proxy.url.includes('pxuser'), false)
     })
   })
 
@@ -672,7 +743,9 @@ describe('feature', () => {
     test('default id generation and no exporter', async () => {
       const h = makeClient({ features: [{ name: 'telemetry' }] })
       await h.op({ op: 'load' })
-      ok(/^t/.test(h.client._telemetry.spans[0].traceId))
+      const span = h.client._telemetry.spans[0]
+      ok(/^[0-9a-f]{32}$/.test(span.traceId) && !/^0+$/.test(span.traceId), span.traceId)
+      ok(/^[0-9a-f]{16}$/.test(span.spanId) && !/^0+$/.test(span.spanId), span.spanId)
     })
   })
 
@@ -763,7 +836,7 @@ describe('feature', () => {
     const h = makeClient({ features: [{ name: 'debug', options: { now: () => 7, redact: ['x-secret'] } }] })
     await h.op({ op: 'load', headers: { 'x-secret': 'hide', 'x-ok': 'show' } })
     const e = h.client._debug.entries[0]
-    strictEqual(e.headers['x-secret'], '<redacted>')
+    strictEqual(e.headers['x-secret'], '[redacted]')
     strictEqual(e.headers['x-ok'], 'show')
   })
 
@@ -779,4 +852,119 @@ describe('feature', () => {
       strictEqual(h.client._netsim.calls, 1)
     })
   }
+
+  // --- abort ----------------------------------------------------------------
+  // A caller's signal ends a request wherever it waits. Each wait is far longer
+  // than the abort, so a request that ignored the signal would take seconds.
+  describe('abort', () => {
+
+    test('a caller abort cancels a request the timeout feature wraps', { skip: skipWithout('timeout') }, async () => {
+      const h = makeClient({ features: [{ name: 'timeout', options: { ms: 5000 } }], server: slowServer(2000) })
+      const ac = new AbortController()
+      const reason = new Error('stop')
+      setTimeout(() => ac.abort(reason), 20)
+      const start = Date.now()
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      ok(Date.now() - start < 1000, 'the request ended at the abort')
+      strictEqual(res.error, reason)
+      strictEqual(h.client._timeout, undefined, 'an abort is not a timeout')
+    })
+
+    test('the deadline still fires while the caller signal stays live', { skip: skipWithout('timeout') }, async () => {
+      const h = makeClient({ features: [{ name: 'timeout', options: { ms: 20 } }], server: slowServer(2000) })
+      const ac = new AbortController()
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      strictEqual(res.error.code, 'timeout')
+      strictEqual(getEventListeners(ac.signal, 'abort').length, 0,
+        'the timeout leaves no listener on the caller signal')
+    })
+
+    test('an aborted request is not retried', { skip: skipWithout('retry') }, async () => {
+      const ac = new AbortController()
+      const rec = recordingServer(() => {
+        ac.abort()
+        return makeResponse(503)
+      })
+      const clock = makeClock()
+      const h = makeClient({
+        features: [{ name: 'retry', options: { retries: 3, minDelay: 10, jitter: false, sleep: clock.sleep } }],
+        server: rec.server,
+      })
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      strictEqual(rec.calls.length, 1)
+      strictEqual(res.error, ac.signal.reason)
+      strictEqual(h.client._retry, undefined, 'no retry was scheduled')
+    })
+
+    test('an abort whose reason is not an Error is not retried either', { skip: skipWithout('retry') }, async () => {
+      // fetch rejects with the reason itself, so a string or a number reaches
+      // retry as a non-Error: it must still end the request, not become a response.
+      const server = slowServer(2000)
+      const h = makeClient({
+        features: [{ name: 'retry', options: { retries: 3, minDelay: 10, jitter: false } }],
+        server,
+      })
+      const ac = new AbortController()
+      setTimeout(() => ac.abort('user cancelled'), 20)
+      const start = Date.now()
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      ok(Date.now() - start < 1000, 'the request ended at the abort')
+      strictEqual(res.ok, false)
+      strictEqual(res.error, 'user cancelled')
+      strictEqual(h.client._retry, undefined, 'no retry was scheduled')
+    })
+
+    test('an abort during the retry backoff ends it', { skip: skipWithout('retry') }, async () => {
+      const ac = new AbortController()
+      const rec = recordingServer(() => makeResponse(503))
+      const h = makeClient({
+        features: [{ name: 'retry', options: { retries: 3, minDelay: 2000, jitter: false } }],
+        server: rec.server,
+      })
+      setTimeout(() => ac.abort(), 20)
+      const start = Date.now()
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      ok(Date.now() - start < 1000, 'the backoff ended at the abort')
+      strictEqual(rec.calls.length, 1)
+      strictEqual(res.error, ac.signal.reason)
+    })
+
+    test('an abort during simulated latency ends the request before the transport', { skip: skipWithout('netsim') }, async () => {
+      const ac = new AbortController()
+      const rec = recordingServer()
+      const h = makeClient({ features: [{ name: 'netsim', options: { latency: 2000 } }], server: rec.server })
+      setTimeout(() => ac.abort(), 20)
+      const start = Date.now()
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      ok(Date.now() - start < 1000, 'the latency ended at the abort')
+      strictEqual(rec.calls.length, 0)
+      strictEqual(res.error, ac.signal.reason)
+    })
+
+    test('an abort while waiting for a rate-limit token ends the wait', { skip: skipWithout('ratelimit') }, async () => {
+      const ac = new AbortController()
+      const rec = recordingServer()
+      const h = makeClient({ features: [{ name: 'ratelimit', options: { rate: 0.5, burst: 1 } }], server: rec.server })
+      await h.op({ op: 'load' })
+      setTimeout(() => ac.abort(), 20)
+      const start = Date.now()
+      const res = await h.op({ op: 'load', ctrl: { signal: ac.signal } })
+      ok(Date.now() - start < 1000, 'the wait ended at the abort')
+      strictEqual(rec.calls.length, 1)
+      strictEqual(res.error, ac.signal.reason)
+    })
+
+    test('the test transport aborts a request in flight', async () => {
+      const sdk = JoplinSDK.test({ net: { latency: 2000 } })
+      const ac = new AbortController()
+      const reason = new Error('stop')
+      setTimeout(() => ac.abort(reason), 20)
+      const start = Date.now()
+      const res: any = await sdk.direct({ path: '/ping', ctrl: { signal: ac.signal } })
+      ok(Date.now() - start < 1000, 'the request ended at the abort')
+      strictEqual(res.ok, false)
+      strictEqual(res.err.code, 'request_aborted')
+      strictEqual(res.err.cause, reason)
+    })
+  })
 })

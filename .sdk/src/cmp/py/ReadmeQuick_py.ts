@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, safeVarName, exampleVarName, matchArg, idLiteral , serverVariables} from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, safeVarName, exampleVarName, listMatchArg, matchExampleItems, requiredItems, litString, requestExampleItems, sendsId, fact, seriesList, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,14 +8,9 @@ import {
 } from '@voxgig/apidef'
 
 
-function listMatchArg(ent: any): string {
-  const idF = entityIdField(ent)
-  return matchArg('py', ent, 'list', idF, idLiteral(ent, 'list', idF))
-}
-
-
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   const { target, ctx$: { model } } = props
+  let step = 0
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
 
@@ -31,7 +26,7 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
 
   const authActive = isAuthActive(model)
 
-  const svars = serverVariables(model)
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
   const pyServerField = 0 === svars.length ? '' :
     `\n    "server": {` +
     svars.map((v: any) => `\n        "${v.name}": "<${v.name}>",`).join('') +
@@ -39,12 +34,12 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
 
   const apikeyImport = authActive ? `import os\n` : ''
   const ctor = authActive
-    ? `${model.const.Name}SDK({\n    "apikey": os.environ.get("${envName(model)}_APIKEY"),${pyServerField}\n})`
+    ? `${model.const.Name}SDK({\n    "apikey": os.environ.get("${envName(model)}_APIKEY"),${fact(model.main[KIT], 'auth').secret ? `\n    "secret": os.environ.get("${envName(model)}_SECRET"),` : ''}${pyServerField}\n})`
     : ('' === pyServerField
       ? `${model.const.Name}SDK()`
       : `${model.const.Name}SDK({${pyServerField}\n})`)
 
-  Content(`### 1. Create a client
+  Content(`### ${++step}. Create a client
 
 \`\`\`python
 ${apikeyImport}from ${model.const.Name.toLowerCase()}_sdk import ${model.const.Name}SDK
@@ -75,24 +70,25 @@ client = ${ctor}
     // placeholder would not parse).
     const pyLit = (type: any, placeholder: string = 'example'): string => {
       const k = canonScalarKey(type)
+      if ('NULL' === k) return 'None'
       if ('INTEGER' === k || 'NUMBER' === k) return '1'
       if ('BOOLEAN' === k) return 'True'
       if ('ARRAY' === k) return '[]'
       if ('OBJECT' === k) return '{}'
-      return `"${placeholder}"`
+      return litString('py', placeholder)
     }
 
     if (opnames.includes('list')) {
-      Content(`### 2. List ${eName.toLowerCase()} records
+      Content(`### ${++step}. List ${eName.toLowerCase()} records
 
-\`list()\` returns a \`list\` of records (each a \`dict\`) and raises on
-error — iterate it directly.
+\`list()\` returns a \`list\` of entities, one per record, and raises on
+error; an entity's \`data_get()\` reads its record (a \`dict\`).
 
 \`\`\`python
 try:
-    ${eVar}s = client.${eName}().list(${listMatchArg(exampleEntity)})
-    for ${eVar} in ${eVar}s:
-        print(${eVar})
+    ${entityListVar(eVar, 'py')} = client.${eName}().list(${listMatchArg('py', exampleEntity)})
+    for ${eVar} in ${entityListVar(eVar, 'py')}:
+        print(${eVar}.data_get())
 except Exception as err:
     print(f"list failed: {err}")
 \`\`\`
@@ -106,18 +102,17 @@ except Exception as err:
       const neVar = exampleVarName(neName.toLowerCase(), 'py')
 
       const neIdF = entityIdField(nestedEntity)
-      const neRequired = opRequestShape(nestedEntity, 'load').items
-        .filter((it: any) => !it.optional)
+      const neRequired = requiredItems(nestedEntity, 'load')
         .sort((a: any, b: any) =>
           (a.name === neIdF ? 1 : 0) - (b.name === neIdF ? 1 : 0))
       const parentItem = neRequired.find((it: any) => it.name !== neIdF) as any
       const parentParam = parentItem && parentItem.name
       const parentName = parentParam ? parentParam.replace(/_id$/, '') : 'its parent'
       const neMatch = neRequired.map((it: any) =>
-        `"${it.name}": ${pyLit(it.type,
+        `${litString('py', it.name)}: ${pyLit(it.type,
           it.name === neIdF ? 'example_id' : 'example_' + it.name)}`)
 
-      Content(`### 3. Load ${neArticle} ${neName.toLowerCase()}
+      Content(`### ${++step}. Load ${neArticle} ${neName.toLowerCase()}
 
 ${neName} is nested under ${parentName}, so provide the \`${parentParam}\`.
 \`load()\` returns the ENTITY — call data_get() for the record — and raises on error.
@@ -125,7 +120,7 @@ ${neName} is nested under ${parentName}, so provide the \`${parentParam}\`.
 \`\`\`python
 try:
     ${neVar} = client.${neName}().load({${neMatch.join(', ')}})
-    print(${neVar})
+    print(${neVar}.data_get())
 except Exception as err:
     print(f"load failed: {err}")
 \`\`\`
@@ -133,24 +128,23 @@ except Exception as err:
 `)
     }
     else if (opnames.includes('load')) {
-      const loadRequired = opRequestShape(exampleEntity, 'load').items
-        .filter((it: any) => !it.optional || it.name === idF)
+      const loadRequired = matchExampleItems(exampleEntity, 'load', idF)
         .sort((a: any, b: any) =>
           (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
       const loadArg = 0 < loadRequired.length
         ? `{${loadRequired.map((it: any) =>
-          `"${it.name}": ${pyLit(it.type,
+          `${litString('py', it.name)}: ${pyLit(it.type,
             it.name === idF ? 'example_id' : 'example_' + it.name)}`).join(', ')}}`
         : ''
 
-      Content(`### 3. Load ${article} ${eName.toLowerCase()}
+      Content(`### ${++step}. Load ${article} ${eName.toLowerCase()}
 
 \`load()\` returns the ENTITY — call data_get() for the record — and raises on error.
 
 \`\`\`python
 try:
     ${eVar} = client.${eName}().load(${loadArg})
-    print(${eVar})
+    print(${eVar}.data_get())
 except Exception as err:
     print(f"load failed: {err}")
 \`\`\`
@@ -159,15 +153,15 @@ except Exception as err:
     }
 
     const examplePairs = (opname: string): string[] => {
-      const items = opRequestShape(exampleEntity, opname).items
-        .filter((it: any) => (it.name !== idF && it.name !== 'id') ||
+      const items = requestExampleItems(exampleEntity, opname)
+        .filter((it: any) => (it.name !== idF && (it.name !== 'id' || !it.optional)) ||
           ('create' === opname && !it.optional))
       const required = items.filter((it: any) => !it.optional)
       const optional = items.filter((it: any) => it.optional)
       const chosen = 'create' === opname
         ? (required.length ? required : items.slice(0, 2))
         : required.concat(optional).slice(0, Math.max(2, required.length))
-      return chosen.map((it: any) => `"${it.name}": ${pyLit(it.type, 'example_' + it.name)}`)
+      return chosen.map((it: any) => `${litString('py', it.name)}: ${pyLit(it.type, 'example_' + it.name)}`)
     }
 
     // The id VALUE for an update/remove match: taken off the returned `created`
@@ -178,11 +172,13 @@ except Exception as err:
       return it && it.type
     }
     const idValueFor = (opname: string): string => (null != dataIdF && opnames.includes('create'))
-      ? `created.data_get()["${dataIdF}"]`
+      ? `created.data_get()[${litString('py', dataIdF)}]`
       : pyLit(idParamType(opname), 'example_id')
 
-    if (opnames.includes('create') || opnames.includes('update') || opnames.includes('remove')) {
-      Content(`### 4. Create, update, and remove
+    if (opnames.includes('create') || opnames.includes('update') || opnames.includes('patch') ||
+      opnames.includes('remove')) {
+      Content(`### ${++step}. ${seriesList(['create', 'update', 'patch', 'remove']
+        .filter((o: string) => opnames.includes(o))).replace(/^./, (c: string) => c.toUpperCase())}
 
 \`\`\`python
 `)
@@ -193,21 +189,27 @@ created = client.${eName}().create({${examplePairs('create').join(', ')}})
 `)
       }
       if (opnames.includes('update')) {
-        const updatePairs = (idF ? [`"${idF}": ${idValueFor('update')}`] : []).concat(examplePairs('update'))
+        const updatePairs = (sendsId(exampleEntity, 'update', idF) ? [`${litString('py', idF)}: ${idValueFor('update')}`] : []).concat(examplePairs('update'))
         const fromCreated = null != dataIdF && opnames.includes('create')
-        Content(`# Update${fromCreated ? " — the created record's id is a plain dict key" : ''}
+        Content(`# Update${fromCreated ? " — the created entity's record holds its id" : ''}
 client.${eName}().update({${updatePairs.join(', ')}})
 
 `)
       }
+      if (opnames.includes('patch')) {
+        const patchPairs = (sendsId(exampleEntity, 'patch', idF) ? [`${litString('py', idF)}: ${idValueFor('patch')}`] : []).concat(examplePairs('patch'))
+        Content(`# Patch — sends only the fields given
+client.${eName}().patch({${patchPairs.join(', ')}})
+
+`)
+      }
       if (opnames.includes('remove')) {
-        const removePairs = opRequestShape(exampleEntity, 'remove').items
-          .filter((it: any) => !it.optional || it.name === idF)
+        const removePairs = matchExampleItems(exampleEntity, 'remove', idF)
           .sort((a: any, b: any) =>
             (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
           .map((it: any) => it.name === idF
-            ? `"${it.name}": ${idValueFor('remove')}`
-            : `"${it.name}": ${pyLit(it.type, 'example_' + it.name)}`)
+            ? `${litString('py', it.name)}: ${idValueFor('remove')}`
+            : `${litString('py', it.name)}: ${pyLit(it.type, 'example_' + it.name)}`)
         Content(`# Remove
 client.${eName}().remove(${removePairs.length ? `{${removePairs.join(', ')}}` : ''})
 `)

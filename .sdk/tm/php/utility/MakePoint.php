@@ -4,9 +4,26 @@ declare(strict_types=1);
 // Joplin SDK utility: make_point
 
 require_once __DIR__ . '/../core/Helpers.php';
+require_once __DIR__ . '/Param.php';
+require_once __DIR__ . '/PrepareMethod.php';
 
 class JoplinMakePoint
 {
+    // The path parameters of a point that neither the call nor the entity
+    // gives a value for, looked up as prepareParams looks them up.
+    private static function unfilled(JoplinContext $ctx, mixed $point): array
+    {
+        $parts = \Voxgig\Struct\Struct::getprop($point, 'parts');
+        $missing = [];
+        foreach (is_array($parts) ? $parts : [] as $part) {
+            if (is_string($part) && preg_match('/^\{([^{}\/]+)\}$/D', $part, $found) &&
+                null === JoplinParam::value($ctx, $point, $found[1])) {
+                $missing[] = $found[1];
+            }
+        }
+        return $missing;
+    }
+
     public static function call(JoplinContext $ctx): array
     {
         if (isset($ctx->out['point'])) {
@@ -24,10 +41,11 @@ class JoplinMakePoint
         $op = $ctx->op;
         $options = $ctx->options;
 
-        $allow_op = \Voxgig\Struct\Struct::getpath($options, 'allow.op') ?? '';
-        if (strpos($allow_op, $op->name) === false) {
+        $allow_op = \Voxgig\Struct\Struct::getpath($options, 'allow.op');
+        if (!JoplinPrepareMethod::allowed($allow_op, $op->name)) {
+            $shown = is_string($allow_op) ? $allow_op : '';
             return [null, $ctx->make_error('point_op_allow',
-                "Operation \"{$op->name}\" not allowed by SDK option allow.op value: \"{$allow_op}\"")];
+                "Operation \"{$op->name}\" not allowed by SDK option allow.op value: \"{$shown}\"")];
         }
 
         if (empty($op->points)) {
@@ -35,19 +53,26 @@ class JoplinMakePoint
                 "Operation \"{$op->name}\" has no endpoint definitions.")];
         }
 
-        if (count($op->points) === 1) {
+        $reqselector = $op->input === 'data' ? $ctx->reqdata : $ctx->reqmatch;
+        $selector = $op->input === 'data' ? $ctx->data : $ctx->match;
+
+        // A lone point still needs the call's action to agree with its own;
+        // the selection below refuses a mismatch either way.
+        if (count($op->points) === 1 &&
+            \Voxgig\Struct\Struct::getprop($reqselector, '$action') ===
+            \Voxgig\Struct\Struct::getprop(
+                \Voxgig\Struct\Struct::getprop($op->points[0], 'select'), '$action')) {
             $ctx->point = $op->points[0];
         } else {
-            $reqselector = $op->input === 'data' ? $ctx->reqdata : $ctx->reqmatch;
-            $selector = $op->input === 'data' ? $ctx->data : $ctx->match;
-
             $point = null;
             $matched = false;
             foreach ($op->points as $p) {
                 $select_def = JoplinHelpers::to_map(\Voxgig\Struct\Struct::getprop($p, 'select'));
                 $found = true;
 
-                if ($selector && $select_def) {
+                // An empty stored match is falsy in PHP; the point's exist
+                // list is tested regardless.
+                if (null !== $selector && $select_def) {
                     $exist = \Voxgig\Struct\Struct::getprop($select_def, 'exist');
                     if (is_array($exist)) {
                         foreach ($exist as $ek) {
@@ -88,6 +113,29 @@ class JoplinMakePoint
                 // fallback lands on the action point itself.
                 $unmatched_action = $reqselector
                     ? \Voxgig\Struct\Struct::getprop($reqselector, '$action') : null;
+                $acting = null === $unmatched_action ? [] : array_values(array_filter($op->points,
+                    fn($cand) => $unmatched_action === \Voxgig\Struct\Struct::getprop(
+                        \Voxgig\Struct\Struct::getprop($cand, 'select'), '$action')));
+                if (0 < count($acting)) {
+                    $missing = [];
+                    foreach ($acting as $cand) {
+                        $exist = \Voxgig\Struct\Struct::getprop(
+                            \Voxgig\Struct\Struct::getprop($cand, 'select'), 'exist');
+                        foreach (is_array($exist) ? $exist : [] as $ek) {
+                            $key = (string)$ek;
+                            if (null === \Voxgig\Struct\Struct::getprop($reqselector, $key) &&
+                                null === \Voxgig\Struct\Struct::getprop($selector, $key) &&
+                                !in_array($key, $missing, true)) {
+                                $missing[] = $key;
+                            }
+                        }
+                    }
+                    return [null, $ctx->make_error('point_no_match',
+                        "Operation \"{$op->name}\" action \"" .
+                        \Voxgig\Struct\Struct::stringify($unmatched_action) .
+                        '" has no endpoint whose required fields are all given (missing: ' .
+                        implode(', ', $missing) . ').')];
+                }
                 if (null !== $unmatched_action) {
                     return [null, $ctx->make_error('point_action_invalid',
                         "Operation \"{$op->name}\" action \"" .
@@ -110,16 +158,40 @@ class JoplinMakePoint
                     $last = $parts[count($parts) - 1];
                     return is_string($last) && 0 === strpos($last, '{');
                 };
-                $point = $op->points[0];
-                foreach ($op->points as $p) {
-                    if ($terminal_param($p) !== $terminal_param($point)) {
-                        if ($terminal_param($p)) {
-                            $point = $p;
+                $own_point = function (array $points) use ($parts_len, $terminal_param) {
+                    $best = $points[0];
+                    foreach ($points as $p) {
+                        if ($terminal_param($p) !== $terminal_param($best)) {
+                            if ($terminal_param($p)) {
+                                $best = $p;
+                            }
+                        } elseif ($parts_len($p) < $parts_len($best)) {
+                            $best = $p;
                         }
-                    } elseif ($parts_len($p) < $parts_len($point)) {
-                        $point = $p;
                     }
+                    return $best;
+                };
+
+                // A call without an action falls back to a point without one,
+                // as generation does, and only to a route the call can fill.
+                $plain = array_values(array_filter($op->points, fn($p) => null ===
+                    \Voxgig\Struct\Struct::getprop(
+                        JoplinHelpers::to_map(\Voxgig\Struct\Struct::getprop($p, 'select')), '$action')));
+                if (0 === count($plain)) {
+                    return [null, $ctx->make_error('point_action_required',
+                        "Operation \"{$op->name}\" has only action endpoints; pass \$action to choose one.")];
                 }
+
+                $fillable = array_values(array_filter($plain,
+                    fn($p) => 0 === count(self::unfilled($ctx, $p))));
+
+                if (0 === count($fillable)) {
+                    return [null, $ctx->make_error('point_no_match',
+                        "Operation \"{$op->name}\" has no endpoint whose path parameters are all given (missing: " .
+                        implode(', ', self::unfilled($ctx, $own_point($plain))) . ").")];
+                }
+
+                $point = $own_point($fillable);
             }
 
             if ($reqselector) {

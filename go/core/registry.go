@@ -16,13 +16,15 @@ var NewRatelimitFeatureFunc func() Feature
 
 var NewRetryFeatureFunc func() Feature
 
+var NewStationFeatureFunc func() Feature
+
 var NewTestFeatureFunc func() Feature
 
 var NewTimeoutFeatureFunc func() Feature
 
-var NewFolderEntityFunc func(client *JoplinSDK, entopts map[string]any) JoplinEntity
+var NewFolderEntityFunc func(client *JoplinSDK, entopts map[string]any) JoplinEntityBase
 
-var NewNoteEntityFunc func(client *JoplinSDK, entopts map[string]any) JoplinEntity
+var NewNoteEntityFunc func(client *JoplinSDK, entopts map[string]any) JoplinEntityBase
 
-var NewTagEntityFunc func(client *JoplinSDK, entopts map[string]any) JoplinEntity
+var NewTagEntityFunc func(client *JoplinSDK, entopts map[string]any) JoplinEntityBase
 

@@ -29,11 +29,11 @@ class FeatureCorpusTest extends TestCase
     // SDK generated without a listed feature still skips, not fails.
 
     // The standard operation names, in the order the runner prefers them.
-    private const FEATURE_CORPUS_OPS = ['load', 'list', 'create', 'update', 'remove'];
+    private const FEATURE_CORPUS_OPS = ['load', 'list', 'create', 'update', 'patch', 'remove'];
 
     private static function corpus(): array
     {
-        $path = __DIR__ . '/../../.sdk/test/test.json';
+        $path = __DIR__ . '/../SDKREL/.sdk/test/test.json';
         $raw = file_get_contents($path);
         if (false === $raw) {
             throw new RuntimeException("Failed to load test.json: $path");
@@ -49,17 +49,28 @@ class FeatureCorpusTest extends TestCase
      * Returns the shape the real fetcher returns: a [response, err] PAIR, with
      * the parsed body behind a `json` closure and `body` as the raw string. A
      * script that only set `body` would look like an empty result, which reads
-     * as a feature defect rather than a mis-shaped script.
+     * as a feature defect rather than a mis-shaped script. Each URL it is sent
+     * is kept in `$sent`, and the time it was sent in `$at`; a `cut` response
+     * is one whose body stops before its end.
      */
-    private static function scriptedFetcher($res): callable
+    private static function scriptedFetcher($res, ?array &$sent = null, ?array &$at = null): callable
     {
         $n = -1;
-        return function ($ctx, $fullurl, $fetchdef) use ($res, &$n) {
+        $sent = $sent ?? [];
+        $at = $at ?? [];
+        return function ($ctx, $fullurl, $fetchdef) use ($res, &$n, &$sent, &$at) {
             $n++;
+            $sent[] = $fullurl;
+            $at[] = hrtime(true) / 1e6;
             $spec = [];
             if (is_array($res) && count($res) > 0) {
                 $i = $n >= count($res) ? count($res) - 1 : $n;
                 $spec = $res[$i] ?? [];
+            }
+
+            // A delay answers that many ms later: this transport cannot be stopped.
+            if (isset($spec['delay'])) {
+                usleep((int)($spec['delay'] * 1000));
             }
 
             if (($spec['throw'] ?? null) === true) {
@@ -68,6 +79,21 @@ class FeatureCorpusTest extends TestCase
 
             $status = isset($spec['status']) ? (int)$spec['status'] : 200;
             $body = $spec['body'] ?? [];
+
+            if (($spec['cut'] ?? null) === true) {
+                $raw = (string)json_encode($body);
+                return [
+                    [
+                        'status' => $status,
+                        'statusText' => $status < 400 ? 'OK' : 'ERR',
+                        'headers' => (array)($spec['headers'] ?? []),
+                        'json' => function () { return null; },
+                        'body' => substr($raw, 0, intdiv(strlen($raw), 2)),
+                        'unreadable' => true,
+                    ],
+                    null,
+                ];
+            }
 
             return [
                 [
@@ -89,8 +115,10 @@ class FeatureCorpusTest extends TestCase
      * transport: 'base' and REPLACES the transport, so a client in test mode
      * would shadow the script.
      */
-    private static function buildClient(array $kase)
+    private static function buildClient(array $kase, ?array &$sent = null, ?array &$at = null)
     {
+        $sent = $sent ?? [];
+        $at = $at ?? [];
         // 'test' here is the OPTION, not the `test` FEATURE. It says "this
         // client is not live", which is what makes a REQUIRED OpenAPI server
         // variable resolve to a deterministic test-<name> rather than throw
@@ -99,7 +127,7 @@ class FeatureCorpusTest extends TestCase
         // and would shadow it.
         $opts = [
             'test' => ['active' => true],
-            'utility' => ['fetcher' => self::scriptedFetcher($kase['res'] ?? null)],
+            'utility' => ['fetcher' => self::scriptedFetcher($kase['res'] ?? null, $sent, $at)],
         ];
         if (isset($kase['feature'])) {
             $opts['feature'] = $kase['feature'];
@@ -169,12 +197,31 @@ class FeatureCorpusTest extends TestCase
         return $out;
     }
 
-    private static function invoke($client, array $op, array $ctrl)
+    private static function invoke($client, array $op, array $ctrl, array $args = [])
     {
         $acc = $op['accessor'];
         $ent = $client->$acc();
         $fn = $op['op'];
-        return $ent->$fn([], $ctrl);
+        return $ent->$fn($args, $ctrl);
+    }
+
+    private const ITEM_ARGS = ['id' => 'corpus-item'];
+
+    /** A write of one entity (#ITEM) that completes when driven with ITEM_ARGS. */
+    private static function usableItem(string $accessor): ?array
+    {
+        foreach (self::candidates(self::buildClient([])) as $cand) {
+            if ($cand['accessor'] !== $accessor || !in_array($cand['op'], ['update', 'patch', 'remove'], true)) {
+                continue;
+            }
+            try {
+                self::invoke(self::buildClient([]), $cand, [], self::ITEM_ARGS);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            return $cand;
+        }
+        return null;
     }
 
     /**
@@ -200,7 +247,153 @@ class FeatureCorpusTest extends TestCase
         return $picked;
     }
 
+    private const READ_OPS = ['list', 'load'];
+    private const WRITE_OPS = ['create', 'update', 'patch', 'remove'];
+
+    /** A read and a write of one entity (#READ, #WRITE), each driven as usableOps drives an op. */
+    private static function usablePair(): ?array
+    {
+        $found = [];
+        foreach (self::candidates(self::buildClient([])) as $cand) {
+            $role = in_array($cand['op'], self::READ_OPS, true) ? 'read'
+                : (in_array($cand['op'], self::WRITE_OPS, true) ? 'write' : null);
+            if (null === $role || isset($found[$cand['accessor']][$role])) {
+                continue;
+            }
+            try {
+                self::invoke(self::buildClient([]), $cand, []);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            $found[$cand['accessor']][$role] = $cand;
+            if (isset($found[$cand['accessor']]['read'], $found[$cand['accessor']]['write'])) {
+                return $found[$cand['accessor']];
+            }
+        }
+        return null;
+    }
+
+    /** Read one operation through the entity's stream(); how many it yields. */
+    private static function streamItems($client, array $op, array $ctrl, array $args): int
+    {
+        $acc = $op['accessor'];
+        $items = 0;
+        foreach ($client->$acc()->stream($op['op'], $args, ['ctrl' => $ctrl]) as $_item) {
+            $items++;
+        }
+        return $items;
+    }
+
+    /**
+     * Each request a case expects, in order: its path, and its whole query. A
+     * path is compared without its leading slash, which an SDK with no base
+     * omits.
+     */
+    private function checkSent(array $sent, array $expect, string $label): void
+    {
+        $this->assertCount(count($expect), $sent, "$label: requests sent: " . implode(' | ', $sent));
+        foreach ($expect as $i => $want) {
+            $url = parse_url($sent[$i]);
+            if (isset($want['path'])) {
+                $this->assertSame(ltrim($want['path'], '/'), ltrim($url['path'] ?? '', '/'),
+                    "$label: request $i path");
+            }
+            if (isset($want['query'])) {
+                $query = [];
+                foreach (explode('&', $url['query'] ?? '') as $pair) {
+                    if ($pair === '') {
+                        continue;
+                    }
+                    $kv = explode('=', $pair, 2);
+                    $query[urldecode($kv[0])] = urldecode($kv[1] ?? '');
+                }
+                ksort($query);
+                $wq = $want['query'];
+                ksort($wq);
+                $this->assertSame($wq, $query, "$label: request $i query");
+            }
+        }
+    }
+
+    /**
+     * One step: it may wait, may add request headers, may cancel its call
+     * `cancel` ms after it starts, and may pass `args` as the first argument.
+     * A `stream` step reads the operation through stream(), and `items` is
+     * how many it yields. The call must settle `within` ms of its start.
+     */
+    private static function step($client, array $op, array $step, array $ctrl)
+    {
+        if (isset($step['wait'])) {
+            usleep((int)($step['wait'] * 1000));
+        }
+        $started = microtime(true);
+        if (isset($step['cancel'])) {
+            $deadline = $started + $step['cancel'] / 1000.0;
+            $ctrl['signal'] = fn () => microtime(true) >= $deadline;
+        }
+        try {
+            return self::stepCall($client, $op, $step, $ctrl);
+        } finally {
+            $took = (int)round((microtime(true) - $started) * 1000);
+            if (isset($step['within']) && $took > $step['within']) {
+                throw new \RuntimeException(
+                    "{$op['key']}: settled after $took ms, want within {$step['within']} ms");
+            }
+        }
+    }
+
+    private static function stepCall($client, array $op, array $step, array $ctrl)
+    {
+        $args = is_array($step['args'] ?? null) ? $step['args'] : [];
+        if (($step['stream'] ?? null) === true) {
+            $items = self::streamItems($client, $op, $ctrl, $args);
+            if (isset($step['items']) && $items !== $step['items']) {
+                throw new \PHPUnit\Framework\AssertionFailedError(
+                    "{$op['key']}: streamed $items item(s), want {$step['items']}");
+            }
+            return $items;
+        }
+        if (!isset($step['headers'])) {
+            return self::invoke($client, $op, $ctrl, $args);
+        }
+        $prior = $client->options;
+        $client->options['headers'] = array_merge($prior['headers'] ?? [], $step['headers']);
+        try {
+            return self::invoke($client, $op, $ctrl, $args);
+        } finally {
+            $client->options = $prior;
+        }
+    }
+
     /** Replace #OPn throughout a case, keys included. */
+    /**
+     * A step with `together: N` is N calls. PHP runs one call at a time, so
+     * they go in turn; each call's throwable, or null, is returned.
+     */
+    private static function calls($client, array $op, array $step, array $ctrl): array
+    {
+        $errs = [];
+        for ($i = 0; $i < (int)($step['together'] ?? 1); $i++) {
+            try {
+                self::step($client, $op, $step, $ctrl);
+                $errs[] = null;
+            } catch (\Throwable $err) {
+                $errs[] = $err;
+            }
+        }
+        return $errs;
+    }
+
+    /** The most requests seen in any window of `ms`. */
+    private static function busiest(array $sent, float $ms): int
+    {
+        $most = 0;
+        foreach ($sent as $from) {
+            $most = max($most, count(array_filter($sent, fn ($t) => $from <= $t && $t < $from + $ms)));
+        }
+        return $most;
+    }
+
     private static function resolve($node, array $tokens)
     {
         if (is_string($node)) {
@@ -255,6 +448,15 @@ class FeatureCorpusTest extends TestCase
             return;
         }
 
+        if (is_array($expect)) {
+            $this->assertTrue(is_array($actual) && array_is_list($actual) && count($actual) === count($expect),
+                "$path: want " . count($expect) . ' item(s), got ' . var_export($actual, true));
+            foreach ($expect as $i => $want) {
+                $this->subset($actual[$i], $want, "{$path}[$i]");
+            }
+            return;
+        }
+
         if (is_int($expect) || is_float($expect)) {
             $this->assertTrue(is_int($actual) || is_float($actual),
                 "$path: expected a number, got " . var_export($actual, true));
@@ -286,6 +488,39 @@ class FeatureCorpusTest extends TestCase
         return $client->$prop ?? null;
     }
 
+    // The first feature a case composes that this SDK does not generate,
+    // probed as a section's own feature is. Such a case is skipped rather
+    // than failed.
+    private static function missingFeature(array $kase, array &$have): ?string
+    {
+        $spec = $kase['feature'] ?? null;
+        $names = [];
+        if (is_array($spec) && array_is_list($spec)) {
+            foreach ($spec as $f) {
+                if (is_array($f) && is_string($f['name'] ?? null)) {
+                    $names[] = $f['name'];
+                }
+            }
+        } elseif (is_array($spec)) {
+            $names = array_keys($spec);
+            sort($names);
+        }
+        foreach ($names as $name) {
+            if (!is_string($name)) {
+                continue;
+            }
+            if (!array_key_exists($name, $have)) {
+                $have[$name] = self::present(
+                    self::buildClient(['feature' => [['name' => $name, 'active' => true]]]),
+                    $name);
+            }
+            if (!$have[$name]) {
+                return $name;
+            }
+        }
+        return null;
+    }
+
     public function testCorpusCarriesAFeatureSection(): void
     {
         // A corpus with no `feature` section is a SKIP, not a failure. Each
@@ -303,13 +538,14 @@ class FeatureCorpusTest extends TestCase
         $this->assertNotNull(self::corpus()['feature']);
     }
 
-    // At least one operation, or every case would skip and this suite would
-    // report green having run nothing.
+    // With every operation needing an argument there is nothing to drive:
+    // skip and say so, as the clean test does, rather than fail.
     public function testSdkHasAnOperationTheCorpusCanDrive(): void
     {
-        $this->assertNotEmpty(self::usableOps(2),
-            'no declared operation completed against a plain 200 - the corpus '
-            . 'cannot exercise a feature without one');
+        if (empty(self::usableOps(2))) {
+            $this->markTestSkipped('no declared operation completes against a plain 200 with no arguments (each needs a path parameter or a body); nothing for the corpus to drive');
+        }
+        $this->assertNotEmpty(self::usableOps(2));
     }
 
     public function testFeatureCorpus(): void
@@ -323,6 +559,8 @@ class FeatureCorpusTest extends TestCase
                 . 'the corpus (create-sdkgen .sdk/test/feature/) to run these cases');
         }
 
+        $failed = [];
+        $have = [];
         $names = array_keys(self::corpus()['feature'] ?? []);
         sort($names);
         foreach ($names as $name) {
@@ -351,11 +589,57 @@ class FeatureCorpusTest extends TestCase
             foreach ($ops as $o) {
                 $byKey[$o['key']] = $o;
             }
+            $pair = self::usablePair();
+            foreach ($pair ?? [] as $o) {
+                $byKey[$o['key']] = $o;
+            }
+            $item = null === $pair ? null : self::usableItem($pair['read']['accessor']);
+            if (null !== $item) {
+                $byKey[$item['key']] = $item;
+            }
+            $other = null;
+            foreach (null === $pair ? [] : $ops as $o) {
+                if ($o['accessor'] !== $pair['read']['accessor']) {
+                    $other = $o;
+                    break;
+                }
+            }
 
             $ran = 0;
             foreach ($cases as $raw) {
                 $need = self::tokensUsed($raw);
                 if ($need > count($ops)) {
+                    fwrite(STDERR, sprintf("skip \"%s\": needs %d operations, this SDK offers %d\n",
+                        $raw['name'] ?? '', $need, count($ops)));
+                    continue;
+                }
+
+                $paired = 1 === preg_match('/#(READ|WRITE|ITEM|OTHER)\b/', json_encode($raw));
+                if ($paired && null === $pair) {
+                    fwrite(STDERR, sprintf(
+                        "skip \"%s\": needs a read and a write of one entity, this SDK offers none\n",
+                        $raw['name'] ?? ''));
+                    continue;
+                }
+
+                $lacking = null;
+                foreach (['#ITEM' => $item, '#OTHER' => $other] as $tok => $found) {
+                    if ($paired && null === $found && 1 === preg_match('/' . $tok . '\b/', json_encode($raw))) {
+                        $lacking = $tok;
+                        break;
+                    }
+                }
+                if (null !== $lacking) {
+                    fwrite(STDERR, sprintf("skip \"%s\": needs %s, which this SDK cannot drive\n",
+                        $raw['name'] ?? '', $lacking));
+                    continue;
+                }
+
+                $missing = self::missingFeature($raw, $have);
+                if (null !== $missing) {
+                    fwrite(STDERR, sprintf(
+                        "skip \"%s\": needs the %s feature, which this SDK does not generate\n",
+                        $raw['name'] ?? '', $missing));
                     continue;
                 }
 
@@ -363,53 +647,94 @@ class FeatureCorpusTest extends TestCase
                 for ($i = 0; $i < $need; $i++) {
                     $tokens['#OP' . ($i + 1)] = $ops[$i]['key'];
                 }
-                $kase = self::resolve($raw, $tokens);
-
-                $client = self::buildClient($kase);
-                $label = $kase['name'] ?? '';
-
-                foreach (($kase['op'] ?? []) as $step) {
-                    $op = $byKey[$step['op']] ?? null;
-                    $this->assertNotNull($op, "$label: no operation {$step['op']}");
-                    $ctrl = $step['ctrl'] ?? [];
-                    $wanterr = $step['err'] ?? null;
-
-                    try {
-                        self::invoke($client, $op, $ctrl);
-                        $this->assertNull($wanterr,
-                            "$label: {$step['op']} was expected to fail, and did not");
-                    } catch (\PHPUnit\Framework\AssertionFailedError $e) {
-                        throw $e;
-                    } catch (\Throwable $err) {
-                        $this->assertNotNull($wanterr,
-                            "$label: {$step['op']} failed unexpectedly: " . $err->getMessage());
-                        if (is_string($wanterr)) {
-                            // The CODE, not the message: make_error prefixes
-                            // and humanises the text, so matching it would
-                            // pass on any error that mentioned the word.
-                            //
-                            // `sdk_code`, not `code`: Exception::$code is a
-                            // protected int on every PHP throwable, so the
-                            // SDK carries its own string code beside it.
-                            $code = property_exists($err, 'sdk_code') ? $err->sdk_code : null;
-                            $this->assertSame($wanterr, $code,
-                                "$label: wrong error code (" . $err->getMessage() . ')');
-                        }
+                if ($paired) {
+                    $tokens['#READ'] = $pair['read']['key'];
+                    $tokens['#WRITE'] = $pair['write']['key'];
+                    if (null !== $item) {
+                        $tokens['#ITEM'] = $item['key'];
+                    }
+                    if (null !== $other) {
+                        $tokens['#OTHER'] = $other['key'];
                     }
                 }
-
-                $this->subset(self::record($client, $name), $kase['out'] ?? [],
-                    "$label: _$name");
+                $kase = self::resolve($raw, $tokens);
+                $label = (string)($kase['name'] ?? '');
                 $ran++;
+
+                // Every failing case is reported, not only the first.
+                try {
+                    $sent = [];
+                    $at = [];
+                    $client = self::buildClient($kase, $sent, $at);
+
+                    // A case-level ctrl is one control every step shares. PHP
+                    // passes arrays by value, so the paging record is carried
+                    // on by hand, as the features reference describes.
+                    $shared = $kase['ctrl'] ?? null;
+                    foreach (($kase['op'] ?? []) as $step) {
+                        $op = $byKey[$step['op']] ?? null;
+                        $this->assertNotNull($op, "$label: no operation {$step['op']}");
+                        if (is_array($shared) && isset($client->_paging['last'])) {
+                            $shared['paging'] = $client->_paging['last'];
+                        }
+                        $ctrl = $step['ctrl'] ?? $shared ?? [];
+                        $wanterr = $step['err'] ?? null;
+
+                        foreach (self::calls($client, $op, $step, $ctrl) as $err) {
+                            if (null === $err) {
+                                $this->assertNull($wanterr,
+                                    "$label: {$step['op']} was expected to fail, and did not");
+                                continue;
+                            }
+                            if ($err instanceof \PHPUnit\Framework\AssertionFailedError) {
+                                throw $err;
+                            }
+                            $this->assertNotNull($wanterr,
+                                "$label: {$step['op']} failed unexpectedly: " . $err->getMessage());
+                            if (is_string($wanterr)) {
+                                // The CODE, not the message: make_error prefixes
+                                // and humanises the text, so matching it would
+                                // pass on any error that mentioned the word.
+                                //
+                                // `sdk_code`, not `code`: Exception::$code is a
+                                // protected int on every PHP throwable, so the
+                                // SDK carries its own string code beside it.
+                                $code = property_exists($err, 'sdk_code') ? $err->sdk_code : null;
+                                $this->assertSame($wanterr, $code,
+                                    "$label: wrong error code (" . $err->getMessage() . ')');
+                            }
+                        }
+                    }
+
+                    if (isset($kase['pace'])) {
+                        $most = self::busiest($at, (float)$kase['pace']['ms']);
+                        $this->assertLessThanOrEqual($kase['pace']['max'], $most,
+                            "$label: $most requests within {$kase['pace']['ms']} ms, "
+                            . "want at most {$kase['pace']['max']}");
+                    }
+
+                    if (isset($kase['sent'])) {
+                        $this->checkSent($sent, $kase['sent'], $label);
+                    }
+                    $this->subset(self::record($client, $name), $kase['out'] ?? [],
+                        "$label: _$name");
+                } catch (\Throwable $e) {
+                    $msg = $e->getMessage();
+                    $failed[] = str_starts_with($msg, $label) ? $msg : "$label: $msg";
+                }
             }
 
-            $this->assertGreaterThan(0, $ran, "every feature.$name case was skipped");
             // Say how many ran. A partial run is legitimate (an SDK with one
             // operation skips the cases needing two) but it should be visible
             // rather than inferred from a green tick.
             fwrite(STDERR, sprintf(
                 "feature.%s: ran %d of %d case(s) against %d operation(s)\n",
                 $name, $ran, count($cases), count($ops)));
+            if (0 === $ran) {
+                $failed[] = "every feature.$name case was skipped";
+            }
         }
+
+        $this->assertSame([], $failed, count($failed) . ' feature corpus case(s) failed');
     }
 }

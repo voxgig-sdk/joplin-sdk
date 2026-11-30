@@ -9,6 +9,32 @@ class JoplinTestFeature < JoplinBaseFeature
   # ops unwrap body.data.<field>, not just one level.
   ENVELOPE_RES_RE = /\A`body\.(.+)`\z/
 
+  # The key a list's response transform
+  # ["`$EACH`", "body", { "`$MERGE`" => "`.<key>`" }] reads each item's record under.
+  ITEM_ENVELOPE_RE = /\A`\.([^.`$]+)`\z/
+
+  def self.item_envelope_key(restf)
+    return nil unless restf.is_a?(Array) && 3 == restf.length &&
+      '`$EACH`' == restf[0] && 'body' == restf[1] && restf[2].is_a?(Hash)
+    merge = restf[2]['`$MERGE`']
+    m = merge.is_a?(String) ? ITEM_ENVELOPE_RE.match(merge) : nil
+    m.nil? ? nil : m[1]
+  end
+
+  # The record the mock keeps: the request data without `$body`, which only the
+  # wire carries.
+  def self.record(reqdata)
+    return reqdata unless reqdata.is_a?(Hash)
+    reqdata.reject { |k, _v| k == "$body" }
+  end
+
+  # The entity's declared identity field (`entity.id.field`), where it names
+  # one other than the `id` every record already carries.
+  def self.declared_id_field(config, entity_name)
+    field = JoplinStruct.getpath(config, ["entity", entity_name, "id", "field"])
+    field.is_a?(String) && !["", "id"].include?(field) ? field : nil
+  end
+
   def initialize
     super
     @version = "0.0.1"
@@ -22,18 +48,20 @@ class JoplinTestFeature < JoplinBaseFeature
     @client = ctx.client
     @options = options
 
-    entity = VoxgigStruct.getprop(options, "entity")
+    entity = JoplinStruct.getprop(options, "entity")
     entity = {} unless entity.is_a?(Hash)
 
     @client.mode = "test"
 
     # Ensure entity ids are correct.
-    VoxgigStruct.walk(entity) do |key, val, parent, path|
+    JoplinStruct.walk(entity, ->(key, val, _parent, path) {
       if path.length == 2 && val.is_a?(Hash) && key
         val["id"] = key
+        id_field = JoplinTestFeature.declared_id_field(ctx.config, path[0])
+        val[id_field] = key unless id_field.nil?
       end
       val
-    end
+    })
 
     test_self = self
 
@@ -51,6 +79,8 @@ class JoplinTestFeature < JoplinBaseFeature
         transform = point["transform"]
         next data unless transform.is_a?(Hash)
         restf = transform["res"]
+        key = JoplinTestFeature.item_envelope_key(restf)
+        next data.map { |item| { key => item } } if !key.nil? && data.is_a?(Array)
         next data unless restf.is_a?(String)
         m = ENVELOPE_RES_RE.match(restf)
         next data if m.nil?
@@ -70,81 +100,50 @@ class JoplinTestFeature < JoplinBaseFeature
       }
 
       op = fctx.op
-      entmap = VoxgigStruct.getprop(entity, op.entity)
+      entmap = JoplinStruct.getprop(entity, op.entity)
       entmap = {} unless entmap.is_a?(Hash)
 
-      # For single-entity ops (load, remove) with an empty explicit match, fall
-      # back to the id the entity client already knows from a prior create/load
-      # (in fctx.match / fctx.data). Mirrors the TS mock where param() resolves
-      # the id from that accumulated state.
-      resolve_match = lambda do |explicit|
-        return explicit if explicit.is_a?(Hash) && !explicit.empty?
-        [fctx.match, fctx.data].each do |src|
-          next if src.nil?
-          v = VoxgigStruct.getprop(src, "id")
-          return { "id" => v } if !v.nil? && v != "__UNDEFINED__"
-        end
-        {}
-      end
-
       if op.name == "load"
-        args = test_self.build_args(fctx, op, resolve_match.call(fctx.reqmatch))
-        found = VoxgigStruct.select(entmap, args)
-        ent = VoxgigStruct.getelem(found, 0)
+        args = test_self.build_args(fctx, op, fctx.reqmatch)
+        found = JoplinStruct.select(entmap, args)
+        ent = JoplinStruct.getelem(found, 0)
         return respond.call(404, nil, { "statusText" => "Not found" }) unless ent
-        VoxgigStruct.delprop(ent, "$KEY")
-        out = VoxgigStruct.clone(ent)
+        JoplinStruct.delprop(ent, "$KEY")
+        out = JoplinStruct.clone(ent)
         respond.call(200, out, nil)
 
       elsif op.name == "list"
         args = test_self.build_args(fctx, op, fctx.reqmatch)
-        found = VoxgigStruct.select(entmap, args)
+        found = JoplinStruct.select(entmap, args)
         return respond.call(404, nil, { "statusText" => "Not found" }) unless found
         if found.is_a?(Array)
-          found.each { |item| VoxgigStruct.delprop(item, "$KEY") }
+          found.each { |item| JoplinStruct.delprop(item, "$KEY") }
         end
-        out = VoxgigStruct.clone(found)
+        out = JoplinStruct.clone(found)
         respond.call(200, out, nil)
 
-      elsif op.name == "update"
-        # Match the existing entity by id only (or its alias). reqdata also
-        # contains the new field values, which would otherwise cause select
-        # to filter out the entity we want to update. When reqdata has no id,
-        # fall back to the id the entity client carries from a prior
-        # create/load (in fctx.match / fctx.data), mirroring the TS mock
-        # where param(ctx,'id') resolves from accumulated state.
-        update_match = {}
-        if fctx.reqdata.is_a?(Hash)
-          update_match["id"] = fctx.reqdata["id"] if fctx.reqdata.key?("id")
-          if op.alias_map
-            alias_id = VoxgigStruct.getprop(op.alias_map, "id")
-            if alias_id && fctx.reqdata.key?(alias_id)
-              update_match[alias_id] = fctx.reqdata[alias_id]
-            end
-          end
-        end
-        update_match = resolve_match.call({}) if update_match.empty?
-        args = test_self.build_args(fctx, op, update_match)
-        found = VoxgigStruct.select(entmap, args)
-        ent = VoxgigStruct.getelem(found, 0)
+      elsif op.name == "update" || op.name == "patch"
+        args = test_self.build_args(fctx, op, JoplinTestFeature.record(fctx.reqdata))
+        found = JoplinStruct.select(entmap, args)
+        ent = JoplinStruct.getelem(found, 0)
         # update miss: 404, never another record
         return respond.call(404, nil, { "statusText" => "Not found" }) unless ent
         if ent.is_a?(Hash) && fctx.reqdata.is_a?(Hash)
-          VoxgigStruct.merge([ent, fctx.reqdata])
+          JoplinStruct.merge([ent, JoplinTestFeature.record(fctx.reqdata)])
         end
-        VoxgigStruct.delprop(ent, "$KEY")
-        out = VoxgigStruct.clone(ent)
+        JoplinStruct.delprop(ent, "$KEY")
+        out = JoplinStruct.clone(ent)
         respond.call(200, out, nil)
 
       elsif op.name == "remove"
-        args = test_self.build_args(fctx, op, resolve_match.call(fctx.reqmatch))
-        found = VoxgigStruct.select(entmap, args)
-        ent = VoxgigStruct.getelem(found, 0)
+        args = test_self.build_args(fctx, op, fctx.reqmatch)
+        found = JoplinStruct.select(entmap, args)
+        ent = JoplinStruct.getelem(found, 0)
         # Remove only the first matched entity. If nothing matches,
         # succeed as a no-op rather than erroring.
         if ent.is_a?(Hash)
-          id = VoxgigStruct.getprop(ent, "id")
-          VoxgigStruct.delprop(entmap, id)
+          id = JoplinStruct.getprop(ent, "id")
+          JoplinStruct.delprop(entmap, id)
         end
         respond.call(200, nil, nil)
 
@@ -153,12 +152,14 @@ class JoplinTestFeature < JoplinBaseFeature
         id = fctx.utility.param.call(fctx, "id")
         id ||= "%04x%04x%04x%04x" % [rand(0x10000), rand(0x10000), rand(0x10000), rand(0x10000)]
 
-        ent = VoxgigStruct.clone(fctx.reqdata)
+        ent = JoplinStruct.clone(JoplinTestFeature.record(fctx.reqdata))
         if ent.is_a?(Hash)
           ent["id"] = id
+          id_field = JoplinTestFeature.declared_id_field(fctx.config, op.entity)
+          ent[id_field] = id if !id_field.nil? && ent[id_field].nil?
           entmap[id.to_s] = ent if id.is_a?(String)
-          VoxgigStruct.delprop(ent, "$KEY")
-          out = VoxgigStruct.clone(ent)
+          JoplinStruct.delprop(ent, "$KEY")
+          out = JoplinStruct.clone(ent)
           return respond.call(200, out, nil)
         end
         respond.call(200, ent, nil)
@@ -172,7 +173,7 @@ class JoplinTestFeature < JoplinBaseFeature
     # per test via `SDK.test({ "net" => { "latency" => ..., ... } })`. When
     # "net" is absent the mock behaves exactly as before (no wrapping), so
     # existing generated tests are unaffected.
-    net = VoxgigStruct.getprop(options, "net")
+    net = JoplinStruct.getprop(options, "net")
     net = nil unless net.is_a?(Hash)
     ctx.utility.fetcher = net.nil? ? test_fetcher : make_netsim(net, test_fetcher)
   end
@@ -193,33 +194,26 @@ class JoplinTestFeature < JoplinBaseFeature
       max <= min ? min : min + ((max - min) >> 1)
     }
 
-    do_sleep = ->(ms) {
-      next if ms.nil? || ms <= 0
-      if net["sleep"].is_a?(Proc)
-        net["sleep"].call(ms)
-      else
-        sleep(ms / 1000.0)
-      end
-    }
+    do_sleep = ->(ms, fetchdef) { _wait(ms, net["sleep"], fetchdef) }
 
     ->(fctx, fullurl, fetchdef) {
       @netcalls += 1
       call = @netcalls
 
       if net["offline"] == true
-        do_sleep.call(pick_latency.call)
+        return nil, _aborted(fctx) if do_sleep.call(pick_latency.call, fetchdef)
         return nil, fctx.make_error("netsim_offline",
           "Simulated network offline (URL was: \"#{fullurl}\")")
       end
 
       if call <= (net["errorTimes"] || 0).to_i
-        do_sleep.call(pick_latency.call)
+        return nil, _aborted(fctx) if do_sleep.call(pick_latency.call, fetchdef)
         return nil, fctx.make_error("netsim_conn",
           "Simulated connection error (call #{call})")
       end
 
       if call <= (net["failTimes"] || 0).to_i
-        do_sleep.call(pick_latency.call)
+        return nil, _aborted(fctx) if do_sleep.call(pick_latency.call, fetchdef)
         status = net["failStatus"].nil? ? 503 : net["failStatus"]
         return {
           "status" => status,
@@ -230,7 +224,7 @@ class JoplinTestFeature < JoplinBaseFeature
         }, nil
       end
 
-      do_sleep.call(pick_latency.call)
+      return nil, _aborted(fctx) if do_sleep.call(pick_latency.call, fetchdef)
       inner.call(fctx, fullurl, fetchdef)
     }
   end
@@ -240,11 +234,11 @@ class JoplinTestFeature < JoplinBaseFeature
   def pick_point(points)
     return nil unless points.is_a?(Array) && !points.empty?
     terminal = ->(p) {
-      parts = VoxgigStruct.getprop(p, "parts")
+      parts = JoplinStruct.getprop(p, "parts")
       parts.is_a?(Array) && !parts.empty? && parts[-1].is_a?(String) && parts[-1].start_with?("{")
     }
     depth = ->(p) {
-      parts = VoxgigStruct.getprop(p, "parts")
+      parts = JoplinStruct.getprop(p, "parts")
       parts.is_a?(Array) ? parts.length : 0
     }
     point = points[0]
@@ -260,39 +254,57 @@ class JoplinTestFeature < JoplinBaseFeature
 
   def build_args(ctx, op, args)
     opname = op.name
-    points = VoxgigStruct.getpath(ctx.config, "entity.#{ctx.entity.get_name}.op.#{opname}.points")
+    points = JoplinStruct.getpath(ctx.config, "entity.#{ctx.entity.get_name}.op.#{opname}.points")
     point = pick_point(points)
 
     # Path AND query: a path-only read misses a query-addressed record
     # (e.g. GET /result?trace_id=), which has no path param at all.
-    params_path = VoxgigStruct.getpath(point, "args.params")
-    reqd_params = VoxgigStruct.select(params_path, { "reqd" => true })
-    query_path = VoxgigStruct.getpath(point, "args.query")
-    reqd_query = VoxgigStruct.select(query_path, { "reqd" => true })
-    reqd = (VoxgigStruct.transform(reqd_params, ["`$EACH`", "", "`$KEY.name`"]) || []) +
-      (VoxgigStruct.transform(reqd_query, ["`$EACH`", "", "`$KEY.name`"]) || [])
+    params_path = JoplinStruct.getpath(point, "args.params")
+    reqd_params = JoplinStruct.select(params_path, { "reqd" => true })
+    query_path = JoplinStruct.getpath(point, "args.query")
+    reqd_query = JoplinStruct.select(query_path, { "reqd" => true })
+    reqd = (JoplinStruct.transform(reqd_params, ["`$EACH`", "", "`$KEY.name`"]) || []) +
+      (JoplinStruct.transform(reqd_query, ["`$EACH`", "", "`$KEY.name`"]) || [])
 
     qand = []
     q = { "`$AND`" => qand }
 
-    if args
-      keys = VoxgigStruct.keysof(args)
-      if keys
-        keys.each do |key|
-          is_id = (key == "id")
-          selected = VoxgigStruct.select(reqd, key)
-          is_reqd = !VoxgigStruct.isempty(selected)
+    ename = ctx.entity.get_name
+    idfrom = JoplinStruct.getpath(ctx.config, "entity.#{ename}.id.from")
+    idfrom = {} unless idfrom.is_a?(Hash)
 
-          if is_id || is_reqd
-            v = ctx.utility.param.call(ctx, key)
-            ka = op.alias_map ? VoxgigStruct.getprop(op.alias_map, key) : nil
+    names = args ? (JoplinStruct.keysof(args) || []).dup : []
 
-            qor = [{ key => v }]
-            qor << { ka => v } if ka.is_a?(String)
-
-            qand << { "`$OR`" => qor }
-          end
+    # With no id in the call, the entity's held id (or composite parts) stands in.
+    if JoplinStruct.getprop(args, "id").nil?
+      parts = JoplinStruct.getpath(ctx.config, "entity.#{ename}.id.parts")
+      parts = (opname == "list" ? [] : ["id"]) unless parts.is_a?(Array)
+      parts.each do |part|
+        pname = part.to_s
+        if !names.include?(pname) && (held?(ctx.match, pname) || held?(ctx.data, pname))
+          names << pname
         end
+      end
+    end
+
+    names.each do |key|
+      is_id = (key == "id")
+      selected = JoplinStruct.select(reqd, key)
+      is_reqd = !JoplinStruct.isempty(selected)
+
+      if is_id || is_reqd
+        v = ctx.utility.param.call(ctx, key)
+        ka = op.alias_map ? JoplinStruct.getprop(op.alias_map, key) : nil
+
+        qor = [{ key => v }]
+        qor << { ka => v } if ka.is_a?(String)
+
+        # An alternative, never a replacement: a seed keeping the parameter
+        # flat is still found.
+        kf = idfrom[key]
+        qor << kf.split(".").reverse.reduce(v) { |acc, k| { k => acc } } if kf.is_a?(String) && kf != key
+
+        qand << { "`$OR`" => qor }
       end
     end
 
@@ -300,5 +312,11 @@ class JoplinTestFeature < JoplinBaseFeature
     ctx.ctrl.explain["test"] = { "query" => q } if ctx.ctrl.explain
 
     q
+  end
+
+  def held?(src, key)
+    return false if src.nil?
+    v = JoplinStruct.getprop(src, key)
+    !v.nil? && v != "__UNDEFINED__"
   end
 end

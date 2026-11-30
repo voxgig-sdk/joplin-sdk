@@ -1,6 +1,6 @@
 -- Joplin SDK utility: make_fetch_def
 
-local vs = require("utility.struct.struct")
+local media = require("utility.media")
 
 local function make_fetch_def_util(ctx)
   local spec = ctx.spec
@@ -29,12 +29,12 @@ local function make_fetch_def_util(ctx)
     headers = spec.headers,
   }
 
+  if ctx.ctrl ~= nil and type(ctx.ctrl.signal) == "function" then
+    fetchdef["signal"] = ctx.ctrl.signal
+  end
+
   if spec.body ~= nil then
-    if type(spec.body) == "table" then
-      fetchdef["body"] = vs.jsonify(spec.body)
-    else
-      fetchdef["body"] = spec.body
-    end
+    fetchdef["body"] = media.request_body(ctx.point, spec.body)
   end
 
   return fetchdef, nil

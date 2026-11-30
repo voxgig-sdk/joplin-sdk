@@ -8,6 +8,8 @@ class Result {
     statusText;
     headers;
     body;
+    // The body verbatim, where the transport read it as text.
+    text;
     err;
     resdata;
     resmatch;
@@ -17,6 +19,7 @@ class Result {
         this.statusText = (0, StructUtility_1.getprop)(resmap, 'statusText', '');
         this.headers = (0, StructUtility_1.getprop)(resmap, 'headers', {});
         this.body = (0, StructUtility_1.getprop)(resmap, 'body');
+        this.text = (0, StructUtility_1.getprop)(resmap, 'text');
         this.err = (0, StructUtility_1.getprop)(resmap, 'err');
         this.resdata = (0, StructUtility_1.getprop)(resmap, 'resdata');
         this.resmatch = (0, StructUtility_1.getprop)(resmap, 'resmatch');

@@ -4,33 +4,30 @@ import {
   File,
   Folder,
   cmp,
-  isHttpBasicAuth,
-  resolveAuthIn,
-  resolveAuthName,
-  resolveAuthPrefix,
+  fact,
 } from '@voxgig/sdkgen'
 
 
 import {
   KIT,
-  getModelPath,
 } from '@voxgig/apidef'
 
 
 const PrepareAuth = cmp(async function PrepareAuth(props: any) {
   const { target } = props
   const { model } = props.ctx$
+  const authFact = fact(model.main[KIT], 'auth')
 
   Folder({ name: 'utility' }, () => {
     File({ name: 'prepare_auth.' + target.ext }, () => {
       Content(render({
         pkg: model.const.Name.toLowerCase() + '_sdk',
         Name: model.const.Name,
-        active: isAuthActive_py(model),
-        where: resolveAuthIn(model),
-        name: resolveAuthName(model),
-        basic: isHttpBasicAuth(model),
-        prefix: resolveAuthPrefix(model),
+        active: !authFact.suppressed,
+        where: authFact.in,
+        name: authFact.name,
+        basic: authFact.basic,
+        prefix: authFact.prefix,
       }))
     })
   })
@@ -54,8 +51,7 @@ function render(spec: AuthSpec): string {
 from __future__ import annotations
 `
 
-  // NO AUTH AT ALL - the project switched it off (see isAuthActive_py for
-  // why only an EXPLICIT switch counts). The SDK gets a prepare_auth that is
+  // NO AUTH AT ALL - the auth fact says it is suppressed. The SDK gets a prepare_auth that is
   // honest about it rather than one that pops a header nobody set;
   // voxgig_struct is not imported, because nothing here reads an option.
   if (!spec.active) {
@@ -84,13 +80,14 @@ def prepare_auth_util(ctx):
 function renderHeader(spec: AuthSpec, head: string): string {
   return head + (spec.basic ? `import base64
 ` : '') + `from ${spec.pkg}.utility.voxgig_struct import voxgig_struct as vs
+from ${spec.pkg}.utility.param import call_args
 
 HEADER_AUTH = ${pystr(headerName(spec.name))}
 OPTION_APIKEY = "apikey"
 ` + (spec.basic ? `OPTION_SECRET = "secret"
 ` : '') + `NOT_FOUND = "__NOTFOUND__"
 
-
+` + authName('HEADER_AUTH', true) + `
 def prepare_auth_util(ctx):
     spec = ctx.spec
     if spec is None:
@@ -100,10 +97,27 @@ def prepare_auth_util(ctx):
     headers = spec.headers
     options = ctx.client.options_map()
 
+    # A call passing the credential header as an argument its operation
+    # declares sends that value, under the declared or the run-time name.
+    named = (HEADER_AUTH, _auth_name(options))
+    own = [val for _name, orig, val in call_args(ctx, "header")
+           if val is not None and orig.lower() in named]
+    if own:
+        # A redirect to another origin drops what the registry knows.
+        for val in own:
+            ctx.utility.clean_add(ctx, vs.stringify(val))
+        return spec, None
+
     # Public APIs that need no auth omit the options.auth block entirely.
     if options.get("auth") is None:
         headers.pop(HEADER_AUTH, None)
         return spec, None
+
+    name = _auth_name(options)
+
+    # A credential left under the declared name would travel beside the renamed one.
+    if name != HEADER_AUTH:
+        headers.pop(HEADER_AUTH, None)
 
     apikey = vs.getprop(options, OPTION_APIKEY, NOT_FOUND)
 ` + basicBlock(spec) + `
@@ -112,7 +126,7 @@ def prepare_auth_util(ctx):
         or apikey is None
         or apikey == ""
     ):
-        headers.pop(HEADER_AUTH, None)
+        headers.pop(name, None)
     else:
         auth_prefix = ""
         ap = vs.getpath(options, "auth.prefix")
@@ -122,7 +136,7 @@ def prepare_auth_util(ctx):
         if isinstance(apikey, str):
             apikey_val = apikey
         # Empty prefix (raw apiKey credential) must not add a leading space.
-        headers[HEADER_AUTH] = (
+        headers[name] = (
             auth_prefix + " " + apikey_val if auth_prefix else apikey_val
         )
 
@@ -140,9 +154,11 @@ function basicBlock(spec: AuthSpec): string {
   if (!spec.basic) return ''
 
   return `
-    # True HTTP Basic Auth needs TWO credentials, base64-joined - a single
+    # True HTTP Basic Auth joins the two credentials, base64-encoded - a single
     # token in the header (the branch below) can never authenticate against
     # an API that actually checks \`Authorization: Basic base64(user:pass)\`.
+    # The password may be empty (RFC 7617): Lob, for one, documents the key as
+    # the user with a blank password (\`curl -u key:\`).
     if vs.getpath(options, "auth.basic") is True:
         secret = vs.getprop(options, OPTION_SECRET, NOT_FOUND)
         no_apikey = (
@@ -156,17 +172,20 @@ function basicBlock(spec: AuthSpec): string {
             or secret == ""
         )
 
-        if no_apikey or no_secret:
-            headers.pop(HEADER_AUTH, None)
+        if no_apikey:
+            headers.pop(name, None)
         else:
             auth_prefix = ""
             ap = vs.getpath(options, "auth.prefix")
             if isinstance(ap, str):
                 auth_prefix = ap
             b64 = base64.b64encode(
-                (str(apikey) + ":" + str(secret)).encode("utf-8")
+                (str(apikey) + ":" + ("" if no_secret else str(secret))).encode("utf-8")
             ).decode("ascii")
-            headers[HEADER_AUTH] = (
+            # The joined, encoded pair is a wire form neither credential's
+            # own registration covers.
+            ctx.utility.clean_add(ctx, b64)
+            headers[name] = (
                 auth_prefix + " " + b64 if auth_prefix else b64
             )
 
@@ -182,7 +201,7 @@ QUERY_AUTH = ${pystr(spec.name)}
 OPTION_APIKEY = "apikey"
 NOT_FOUND = "__NOTFOUND__"
 
-
+` + authName('QUERY_AUTH', false) + `
 def prepare_auth_util(ctx):
     spec = ctx.spec
     if spec is None:
@@ -197,6 +216,12 @@ def prepare_auth_util(ctx):
         query.pop(QUERY_AUTH, None)
         return spec, None
 
+    name = _auth_name(options)
+
+    # A credential left under the declared name would travel beside the renamed one.
+    if name != QUERY_AUTH:
+        query.pop(QUERY_AUTH, None)
+
     apikey = vs.getprop(options, OPTION_APIKEY, NOT_FOUND)
 
     if (
@@ -204,7 +229,7 @@ def prepare_auth_util(ctx):
         or apikey is None
         or apikey == ""
     ):
-        query.pop(QUERY_AUTH, None)
+        query.pop(name, None)
     else:
         apikey_val = ""
         if isinstance(apikey, str):
@@ -212,7 +237,7 @@ def prepare_auth_util(ctx):
         # NO PREFIX IN A QUERY STRING. \`?${spec.name}=Bearer%20abc\` is not a
         # thing any API reads: the prefix is a header convention, so it is
         # dropped here deliberately rather than silently concatenated.
-        query[QUERY_AUTH] = apikey_val
+        query[name] = apikey_val
 
     return spec, None
 `
@@ -221,36 +246,30 @@ def prepare_auth_util(ctx):
 
 function renderCookie(spec: AuthSpec, head: string): string {
   return head + `from ${spec.pkg}.utility.voxgig_struct import voxgig_struct as vs
+from ${spec.pkg}.utility.prepare_headers import cookie_keep
 
 COOKIE_HEADER = "cookie"
 COOKIE_AUTH = ${pystr(spec.name)}
 OPTION_APIKEY = "apikey"
 NOT_FOUND = "__NOTFOUND__"
 
-
-def _cookies_without_cred(headers):
-    """The cookie header minus our own pair, every other cookie untouched."""
+` + authName('COOKIE_AUTH', false) + `
+def _cookies_without_cred(headers, name):
+    """The cookie header minus the named pair, every other cookie untouched."""
     existing = headers.get(COOKIE_HEADER)
     if not isinstance(existing, str) or existing == "":
         return ""
 
-    kept = []
-    for part in existing.split(";"):
-        piece = part.strip()
-        if piece == "" or piece == COOKIE_AUTH or piece.startswith(COOKIE_AUTH + "="):
-            continue
-        kept.append(piece)
-
-    return "; ".join(kept)
+    return "; ".join(cookie_keep(existing, [name]))
 
 
-def _apply_cookie(headers, value):
-    """Set (value) or remove (None) our pair, leaving the rest in place.
+def _apply_cookie(headers, name, value):
+    """Set (value) or remove (None) the named pair, leaving the rest in place.
 
     Splicing rather than assigning also makes this idempotent: a retried
     request cannot end up with the credential in the header twice.
     """
-    rest = _cookies_without_cred(headers)
+    rest = _cookies_without_cred(headers, name)
 
     if value is None:
         if rest == "":
@@ -259,7 +278,7 @@ def _apply_cookie(headers, value):
             headers[COOKIE_HEADER] = rest
         return
 
-    pair = COOKIE_AUTH + "=" + value
+    pair = name + "=" + value
     headers[COOKIE_HEADER] = rest + "; " + pair if rest else pair
 
 
@@ -274,8 +293,14 @@ def prepare_auth_util(ctx):
 
     # Public APIs that need no auth omit the options.auth block entirely.
     if options.get("auth") is None:
-        _apply_cookie(headers, None)
+        _apply_cookie(headers, COOKIE_AUTH, None)
         return spec, None
+
+    name = _auth_name(options)
+
+    # A credential left under the declared name would travel beside the renamed one.
+    if name != COOKIE_AUTH:
+        _apply_cookie(headers, COOKIE_AUTH, None)
 
     apikey = vs.getprop(options, OPTION_APIKEY, NOT_FOUND)
 
@@ -284,24 +309,31 @@ def prepare_auth_util(ctx):
         or apikey is None
         or apikey == ""
     ):
-        _apply_cookie(headers, None)
+        _apply_cookie(headers, name, None)
     else:
         apikey_val = ""
         if isinstance(apikey, str):
             apikey_val = apikey
         # NO PREFIX IN A COOKIE either - a cookie carries a bare
         # \`name=value\` pair, not a header's scheme-prefixed credential.
-        _apply_cookie(headers, apikey_val)
+        _apply_cookie(headers, name, apikey_val)
 
     return spec, None
 `
 }
 
 
-function isAuthActive_py(model: any): boolean {
-  const auth = getModelPath(model, `main.${KIT}.config.auth`,
-    { only_active: false, required: false })
-  return !(null != auth && false === auth.active)
+// The client's `auth.name` option, when set, replaces the declared name; a
+// header name travels lower-cased.
+function authName(declared: string, header: boolean): string {
+  return `
+def _auth_name(options):
+    name = vs.getpath(options, "auth.name")
+    if isinstance(name, str) and name != "":
+        return ${header ? 'name.lower()' : 'name'}
+    return ${declared}
+
+`
 }
 
 

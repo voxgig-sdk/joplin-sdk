@@ -30,6 +30,7 @@ class EntityOperation {
     } = utility
 
     let fres: Promise<any> | undefined = undefined
+    let predone = false
 
     let ctx: Context = makeContext({
       opname: 'remove',
@@ -81,6 +82,7 @@ class EntityOperation {
       }
 
 
+      predone = true
       // #PreDone-Hook
 
       if (null != ctx.result) {
@@ -103,7 +105,16 @@ class EntityOperation {
       return out
     }
     catch (err: any) {
-      // #PreUnexpected-Hook
+      // What a hook throws here must not escape the cleaning below.
+      try {
+        // Once per operation: makeError fires it for its own error.
+        if (!ctx.unexpectedFired) {
+          // #PreUnexpected-Hook
+        }
+      }
+      catch (hookerr: any) {
+        err = hookerr
+      }
 
       err = this._unexpected(ctx, err)
 
@@ -114,6 +125,12 @@ class EntityOperation {
         // Off-happy-path (throw disabled): typed as any so the method's
         // Promise<EntyClass> return stays clean under strict null checks.
         return undefined as any
+      }
+    }
+    finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await this._lateDone(ctx)
       }
     }
   }

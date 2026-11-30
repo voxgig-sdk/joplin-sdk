@@ -4,6 +4,7 @@
 #include "sdk.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static voxgig_value* get_elem_i(voxgig_value* list, int64_t i) {
@@ -36,6 +37,91 @@ static bool terminal_param(voxgig_value* point) {
   return NULL != s && '{' == s[0];
 }
 
+static voxgig_value* own_point(voxgig_value* points) {
+  voxgig_list* pl = voxgig_as_list(points);
+  voxgig_value* best = pl->items[0];
+  for (size_t i = 0; i < pl->len; i++) {
+    voxgig_value* cand = pl->items[i];
+    bool cand_term = terminal_param(cand);
+    bool best_term = terminal_param(best);
+    if (cand_term != best_term) {
+      if (cand_term) best = cand;
+    }
+    else if (parts_len(cand) < parts_len(best)) {
+      best = cand;
+    }
+  }
+  return best;
+}
+
+// The path parameters of a point that neither the call nor the entity gives a
+// value for, looked up as prepare_params_util looks them up: a list of names.
+static voxgig_value* unfilled(Context* ctx, voxgig_value* point) {
+  voxgig_value* missing = voxgig_new_list();
+  voxgig_value* parts = getp(point, "parts");
+  if (!voxgig_is_list(parts)) return missing;
+
+  voxgig_list* pl = voxgig_as_list(parts);
+  for (size_t i = 0; i < pl->len; i++) {
+    if (!voxgig_is_string(pl->items[i])) continue;
+    const char* part = voxgig_as_string(pl->items[i]);
+    size_t n = strlen(part);
+    if (n < 3 || '{' != part[0] || '}' != part[n - 1] || n - 2 != strcspn(part + 1, "{}/")) continue;
+
+    char* name = (char*)malloc(n - 1);
+    memcpy(name, part + 1, n - 2);
+    name[n - 2] = '\0';
+    voxgig_value* val = param_value(ctx, point, name);
+    if (v_is_noval(val) || v_is_null(val)) {
+      voxgig_list_push(voxgig_as_list(missing), voxgig_new_string(name));
+    }
+    free(name);
+  }
+  return missing;
+}
+
+// The names in a list, joined with a comma, malloc'd.
+static char* join_names(voxgig_value* names) {
+  voxgig_list* nl = voxgig_as_list(names);
+  size_t len = 1;
+  for (size_t i = 0; i < nl->len; i++) len += strlen(voxgig_as_string(nl->items[i])) + 2;
+  char* out = (char*)malloc(len);
+  out[0] = '\0';
+  for (size_t i = 0; i < nl->len; i++) {
+    if (0 < i) strcat(out, ", ");
+    strcat(out, voxgig_as_string(nl->items[i]));
+  }
+  return out;
+}
+
+// The fields the action's points' select.exist lists that neither the call
+// nor the entity holds, each named once; NULL when no point declares the action.
+static voxgig_value* absent_fields(voxgig_value* points, voxgig_value* action,
+                                   voxgig_value* reqselector, voxgig_value* selector) {
+  voxgig_value* missing = NULL;
+  voxgig_list* pl = voxgig_as_list(points);
+  for (size_t i = 0; i < pl->len; i++) {
+    voxgig_value* select = to_map(getp(pl->items[i], "select"));
+    if (!v_eq(action, getp(select, "$action"))) continue;
+    if (NULL == missing) missing = voxgig_new_list();
+    voxgig_value* exist = getp(select, "exist");
+    if (!voxgig_is_list(exist)) continue;
+    voxgig_list* el = voxgig_as_list(exist);
+    for (size_t j = 0; j < el->len; j++) {
+      if (!voxgig_is_string(el->items[j])) continue;
+      const char* key = voxgig_as_string(el->items[j]);
+      if (!v_is_noval(getp(reqselector, key)) || !v_is_noval(getp(selector, key))) continue;
+      bool seen = false;
+      voxgig_list* ml = voxgig_as_list(missing);
+      for (size_t k = 0; k < ml->len && !seen; k++) {
+        seen = 0 == strcmp(key, voxgig_as_string(ml->items[k]));
+      }
+      if (!seen) voxgig_list_push(ml, voxgig_new_string(key));
+    }
+  }
+  return missing;
+}
+
 voxgig_value* make_point_util(Context* ctx, PNError** err) {
   *err = NULL;
 
@@ -54,7 +140,7 @@ voxgig_value* make_point_util(Context* ctx, PNError** err) {
 
   voxgig_value* allow_op_v = getpath2(options, "allow", "op");
   const char* allow_op = voxgig_is_string(allow_op_v) ? voxgig_as_string(allow_op_v) : "";
-  if (!strstr(allow_op, op->name)) {
+  if (!allow_list_has(allow_op_v, op->name)) {
     char buf[512];
     snprintf(buf, sizeof(buf),
              "Operation \"%s\" not allowed by SDK option allow.op value: \"%s\"",
@@ -73,13 +159,17 @@ voxgig_value* make_point_util(Context* ctx, PNError** err) {
     return NULL;
   }
 
-  if (plen == 1) {
+  bool is_data = strcmp(op->input, "data") == 0;
+  voxgig_value* reqselector = is_data ? ctx->reqdata : ctx->reqmatch;
+  voxgig_value* selector = is_data ? ctx->data : ctx->mtch;
+
+  // A lone point still needs the call's action to agree with its own; the
+  // selection below refuses a mismatch either way.
+  if (plen == 1 &&
+      v_eq(getp(reqselector, "$action"),
+           getp(to_map(getp(get_elem_i(points, 0), "select")), "$action"))) {
     ctx->point = get_elem_i(points, 0);
   } else {
-    bool is_data = strcmp(op->input, "data") == 0;
-    voxgig_value* reqselector = is_data ? ctx->reqdata : ctx->reqmatch;
-    voxgig_value* selector = is_data ? ctx->data : ctx->mtch;
-
     voxgig_value* point = voxgig_new_undef();
     bool matched = false;
     for (int64_t i = 0; i < plen; i++) {
@@ -126,6 +216,21 @@ voxgig_value* make_point_util(Context* ctx, PNError** err) {
       // the chosen point's $action and would wave the request through
       // whenever the fallback lands on the action point itself.
       voxgig_value* unmatched_action = getp(reqselector, "$action");
+      voxgig_value* absent = v_is_noval(unmatched_action) ? NULL :
+        absent_fields(points, unmatched_action, reqselector, selector);
+      if (NULL != absent) {
+        char* actstr = voxgig_stringify(unmatched_action, -1);
+        char* names = join_names(absent);
+        char buf[768];
+        snprintf(buf, sizeof(buf),
+                 "Operation \"%s\" action \"%s\" has no endpoint whose required fields are all "
+                 "given (missing: %s).", op->name, actstr ? actstr : "", names);
+        free(names);
+        free(actstr);
+        voxgig_release(absent);
+        *err = context_make_error(ctx, "point_no_match", buf);
+        return NULL;
+      }
       if (!v_is_noval(unmatched_action)) {
         char* actstr = voxgig_stringify(unmatched_action, -1);
         char buf[512];
@@ -135,18 +240,52 @@ voxgig_value* make_point_util(Context* ctx, PNError** err) {
         return NULL;
       }
 
-      point = get_elem_i(points, 0);
+      // A call without an action falls back to a point without one, as
+      // generation does, and only to a route the call can fill.
+      voxgig_value* plain = voxgig_new_list();
       for (int64_t i = 0; i < plen; i++) {
         voxgig_value* cand = get_elem_i(points, i);
-        bool cand_term = terminal_param(cand);
-        bool best_term = terminal_param(point);
-        if (cand_term != best_term) {
-          if (cand_term) point = cand;
-        }
-        else if (parts_len(cand) < parts_len(point)) {
-          point = cand;
+        if (v_is_noval(getp(to_map(getp(cand, "select")), "$action"))) {
+          voxgig_list_push(voxgig_as_list(plain), v_share(cand));
         }
       }
+      if (0 == voxgig_as_list(plain)->len) {
+        voxgig_release(plain);
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "Operation \"%s\" has only action endpoints; pass $action to choose one.",
+                 op->name);
+        *err = context_make_error(ctx, "point_action_required", buf);
+        return NULL;
+      }
+      voxgig_value* fillable = voxgig_new_list();
+      voxgig_list* plain_l = voxgig_as_list(plain);
+      for (size_t i = 0; i < plain_l->len; i++) {
+        voxgig_value* missing = unfilled(ctx, plain_l->items[i]);
+        if (0 == voxgig_as_list(missing)->len) {
+          voxgig_list_push(voxgig_as_list(fillable), v_share(plain_l->items[i]));
+        }
+        voxgig_release(missing);
+      }
+
+      if (0 == voxgig_as_list(fillable)->len) {
+        voxgig_value* missing = unfilled(ctx, own_point(plain));
+        char* names = join_names(missing);
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "Operation \"%s\" has no endpoint whose path parameters are all given (missing: %s).",
+                 op->name, names);
+        free(names);
+        voxgig_release(missing);
+        voxgig_release(fillable);
+        voxgig_release(plain);
+        *err = context_make_error(ctx, "point_no_match", buf);
+        return NULL;
+      }
+
+      point = own_point(fillable);
+      voxgig_release(fillable);
+      voxgig_release(plain);
     }
 
     voxgig_value* req_action = getp(reqselector, "$action");

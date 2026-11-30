@@ -2,6 +2,7 @@ package utility
 
 import (
 	"encoding/json"
+	"errors"
 	"regexp"
 	"sort"
 	"strings"
@@ -45,7 +46,7 @@ func canonNumber(n json.Number) any {
 	return n
 }
 
-func makeOptionsUtil(ctx *core.Context) map[string]any {
+func makeOptionsUtil(ctx *core.Context) (map[string]any, error) {
 	options := ctx.Options
 	if options == nil {
 		options = map[string]any{}
@@ -66,6 +67,34 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 	authsuppressed := authgiven && authval == nil
 
 	opts := vs.Clone(options).(map[string]any)
+
+	config := ctx.Config
+	if config == nil {
+		config = map[string]any{}
+	}
+	cfgopts := map[string]any{}
+	if co, ok := config["options"]; ok && co != nil {
+		if cm, ok := co.(map[string]any); ok {
+			cfgopts = cm
+		}
+	}
+
+	// The secret registry exists BEFORE validation, fed from the raw input, so
+	// the constructor's own rejection of a mistyped credential is clean too.
+	cleanraw := map[string]any{}
+	for _, layer := range []any{core.OPTSPEC["clean"], cfgopts["clean"], opts["clean"]} {
+		for k, v := range core.ToMapAny(layer) {
+			cleanraw[k] = v
+		}
+	}
+	cleancfg := makeCleanConfig(cleanraw)
+	cleanctx := &core.Context{CleanCfg: cleancfg}
+	cleanAddOptions(cleanctx, cleanOmit(opts, "clean"))
+	for _, block := range []map[string]any{cfgopts, opts} {
+		for _, s := range cleanSplit(vs.GetPath(block, []any{"clean", "values"})) {
+			cleancfg.add(s)
+		}
+	}
 
 	var featureorder []any
 	if farr, ok := opts["feature"].([]any); ok {
@@ -91,15 +120,8 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 		opts["feature"] = fmap
 	}
 
-	config := ctx.Config
-	if config == nil {
-		config = map[string]any{}
-	}
-	cfgopts := map[string]any{}
-	if co, ok := config["options"]; ok && co != nil {
-		if cm, ok := co.(map[string]any); ok {
-			cfgopts = cm
-		}
+	if fm, ok := featureDefaults(core.ToMapAny(config["feature"]), opts["feature"]); ok {
+		opts["feature"] = fm
 	}
 
 	optspec := core.OPTSPEC
@@ -121,7 +143,15 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 	// UseNumber() are otherwise judged by a rule nothing else applies.
 	canonNumbers(merged)
 
-	validated, _ := vs.Validate(merged, optspec)
+	verr := refuseStrayKeys(merged, optspec)
+	var validated any
+	if verr == nil {
+		validated, verr = vs.Validate(merged, optspec)
+	}
+	if verr != nil {
+		return nil, cleanUtil(cleanctx,
+			core.NewJoplinError("options_invalid", verr.Error(), nil)).(*core.JoplinError)
+	}
 	opts = validated.(map[string]any)
 
 	// Restore the suppression the optspec default would otherwise erase.
@@ -142,6 +172,7 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 		if mn, ok := vs.GetPath(config, []any{"main", "name"}).(string); ok && mn != "" {
 			sdkname = mn
 		}
+		missing := ""
 		resolved := serverVarRe.ReplaceAllStringFunc(base, func(ph string) string {
 			name := ph[1 : len(ph)-1]
 			val, _ := server[name].(string)
@@ -149,12 +180,18 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 				if testmode {
 					return "test-" + name
 				}
-				panic(sdkname + ": the server variable '" + name + "' is required: " +
-					"the API base URL is '" + base + "' — pass " +
-					`options["server"].(map)["` + name + `"] in the SDK options`)
+				if missing == "" {
+					missing = name
+				}
 			}
 			return val
 		})
+		if missing != "" {
+			return nil, core.NewJoplinError("server_var_required",
+				sdkname+": the server variable '"+missing+"' is required: "+
+					"the API base URL is '"+base+"' — pass "+
+					`"server": map[string]any{"`+missing+`": "..."} in the SDK options`, ctx)
+		}
 		opts["base"] = resolved
 	}
 
@@ -169,32 +206,20 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 		}
 	}
 
-	// Derived clean config.
-	cleanKeys := "key,token,id"
-	if ck := vs.GetPath(opts, []any{"clean", "keys"}); ck != nil {
-		if cks, ok := ck.(string); ok {
-			cleanKeys = cks
+	// Resolve the feature add-order: an explicit array order (above) wins, and
+	// the names it leaves out follow it test-first, then sorted, so the outcome
+	// is deterministic and `test` is the base transport of a map.
+	{
+		given := map[string]bool{}
+		for _, n := range featureorder {
+			given[n.(string)] = true
 		}
-	}
-
-	parts := strings.Split(cleanKeys, ",")
-	var filtered []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			filtered = append(filtered, vs.EscRe(p))
-		}
-	}
-	keyre := strings.Join(filtered, "|")
-
-	// Resolve the feature add-order: an explicit array order (above) wins;
-	// otherwise order the map test-first, then the remaining names sorted, so
-	// the outcome is deterministic and `test` is always the base transport.
-	if len(featureorder) == 0 {
 		fmap := core.ToMapAny(opts["feature"])
 		names := make([]string, 0, len(fmap))
 		for k := range fmap {
-			names = append(names, k)
+			if !given[k] {
+				names = append(names, k)
+			}
 		}
 		sort.Strings(names)
 		hasTest := false
@@ -238,14 +263,146 @@ func makeOptionsUtil(ctx *core.Context) map[string]any {
 		}
 	}
 
-	derived := map[string]any{
-		"clean": map[string]any{},
-	}
-	if keyre != "" {
-		derived["clean"] = map[string]any{"keyre": keyre}
-	}
-	derived["featureorder"] = featureorder
-	opts["__derived__"] = derived
+	opts["__derived__"] = map[string]any{"featureorder": featureorder}
 
-	return opts
+	// Beside the options, not in them: OptionsMap hands them to callers.
+	ctx.CleanCfg = cleancfg
+
+	// Again over the merged result: the config's own defaults can carry one.
+	cleanAddOptions(cleanctx, cleanOmit(opts, "clean", "__derived__"))
+
+	return opts, nil
+}
+
+// The model's options for a feature sit beneath the caller's, key by key: a
+// key the caller sets replaces the default whole, so a list is never merged.
+func featureDefaults(cfgfeature map[string]any, feature any) (map[string]any, bool) {
+	out := map[string]any{}
+	if feature != nil {
+		fm, ok := feature.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		for k, v := range fm {
+			out[k] = v
+		}
+	}
+	for name, fdef := range cfgfeature {
+		dflt := core.ToMapAny(core.ToMapAny(fdef)["options"])
+		given, named := out[name]
+		if dflt == nil || (!named && dflt["active"] != true) {
+			continue
+		}
+		gm := map[string]any{}
+		if named && given != nil {
+			if gm, _ = given.(map[string]any); gm == nil {
+				continue
+			}
+		}
+		merged := vs.Clone(dflt).(map[string]any)
+		for k, v := range gm {
+			merged[k] = v
+		}
+		out[name] = merged
+	}
+	return out, true
+}
+
+// A feature's name is not a field name: only the sensitive names inside its
+// settings count, so `secrets` does not make every setting a secret. Entity
+// blocks (per-entity settings, seeded records) hold no credential, and nor do
+// rbac's rules, keyed by entity and operation names.
+func cleanAddOptions(ctx *core.Context, opts map[string]any) {
+	top := cleanOmit(opts, "feature", "entity")
+	if test, ok := top["test"]; ok {
+		top["test"] = cleanPlain(test, "")
+	}
+	cleanAddSensitive(ctx, top)
+	switch feature := opts["feature"].(type) {
+	case map[string]any:
+		for name, fopts := range feature {
+			cleanAddSensitive(ctx, cleanPlain(fopts, name))
+		}
+	case []any:
+		for _, entry := range feature {
+			m, _ := entry.(map[string]any)
+			name, _ := m["name"].(string)
+			cleanAddSensitive(ctx, cleanPlain(entry, name))
+		}
+	default:
+		cleanAddSensitive(ctx, feature)
+	}
+}
+
+func cleanPlain(block any, name string) any {
+	if m, ok := block.(map[string]any); ok {
+		if "rbac" == name {
+			return cleanOmit(m, "entity", "rules")
+		}
+		return cleanOmit(m, "entity")
+	}
+	return block
+}
+
+func cleanOmit(m map[string]any, keys ...string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	for _, k := range keys {
+		delete(out, k)
+	}
+	return out
+}
+
+
+// Before validate: the struct's own refusal prints the value without its
+// functions, so a misspelled callback key would go unnamed.
+func refuseStrayKeys(opts any, optspec map[string]any) error {
+	fspecs, _ := optspec["feature"].(map[string]any)
+	feature, _ := vs.GetProp(opts, "feature").(map[string]any)
+	for _, name := range sortedKeys(feature) {
+		fopts, ok := feature[name].(map[string]any)
+		spec := specMap(fspecs[name])
+		if !ok || spec == nil || spec["`$OPEN`"] != nil {
+			continue
+		}
+		stray := []string{}
+		for _, k := range sortedKeys(fopts) {
+			if _, has := spec[k]; !has {
+				stray = append(stray, k)
+			}
+		}
+		if 0 < len(stray) {
+			return errors.New("Unexpected keys at field feature." + name + ": " + strings.Join(stray, ", "))
+		}
+	}
+	return nil
+}
+
+func specMap(spec any) map[string]any {
+	alts, ok := spec.([]any)
+	if !ok {
+		m, _ := spec.(map[string]any)
+		return m
+	}
+	from := 0
+	if 0 < len(alts) && "`$NOF`" == alts[0] {
+		from = 2
+	}
+	for i := from; i < len(alts); i++ {
+		if m, ok := alts[i].(map[string]any); ok {
+			return m
+		}
+	}
+	return nil
+}
+
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

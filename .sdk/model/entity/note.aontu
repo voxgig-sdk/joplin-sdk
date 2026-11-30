@@ -139,6 +139,26 @@ main: kit: entity: note: {
       name: "create"
       points: [
         {
+          bf: [
+            "altitude"
+            "author"
+            "body"
+            "created_time"
+            "id"
+            "is_conflict"
+            "is_todo"
+            "latitude"
+            "longitude"
+            "markup_language"
+            "parent_id"
+            "source_url"
+            "title"
+            "todo_completed"
+            "todo_due"
+            "updated_time"
+            "user_created_time"
+            "user_updated_time"
+          ]
           co: {
             id: "POST /notes"
             source: "openapi3"
@@ -146,6 +166,10 @@ main: kit: entity: note: {
           }
           m: "POST"
           o: "/notes"
+          rs: {
+            kind: "json"
+            media: "application/json"
+          }
           s: [
             {
               lit: "notes"
@@ -161,65 +185,6 @@ main: kit: entity: note: {
     list: {
       name: "list"
       points: [
-        {
-          co: {
-            id: "GET /notes"
-            source: "openapi3"
-            version: 2
-          }
-          g: {
-            query: [
-              {
-                k: "query"
-                n: "field"
-                or: "field"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                k: "query"
-                n: "order_by"
-                or: "order_by"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                k: "query"
-                n: "order_dir"
-                or: "order_dir"
-                r: false
-                t: "`$STRING`"
-              }
-              {
-                ex: 1
-                k: "query"
-                n: "page"
-                or: "page"
-                r: false
-                t: "`$INTEGER`"
-              }
-            ]
-          }
-          m: "GET"
-          o: "/notes"
-          q: {
-            exist: [
-              "field"
-              "order_by"
-              "order_dir"
-              "page"
-            ]
-          }
-          s: [
-            {
-              lit: "notes"
-            }
-          ]
-          t: {
-            req: "`reqdata`"
-            res: "`body.items`"
-          }
-        }
         {
           co: {
             id: "GET /notes/{id}/tags"
@@ -238,10 +203,12 @@ main: kit: entity: note: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
-                or: "field"
+                or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -251,9 +218,12 @@ main: kit: entity: note: {
           q: {
             "$action": "tag"
             exist: [
-              "field"
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {
@@ -267,6 +237,75 @@ main: kit: entity: note: {
             }
           ]
           t: {
+            page: {
+              more: "`body.has_more`"
+            }
+            req: "`reqdata`"
+            res: "`body.items`"
+          }
+        }
+        {
+          co: {
+            id: "GET /notes"
+            source: "openapi3"
+            version: 2
+          }
+          g: {
+            query: [
+              {
+                explode: true
+                k: "query"
+                n: "field"
+                or: "fields"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                explode: true
+                k: "query"
+                n: "order_by"
+                or: "order_by"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                explode: true
+                k: "query"
+                n: "order_dir"
+                or: "order_dir"
+                r: false
+                style: "form"
+                t: "`$STRING`"
+              }
+              {
+                ex: 1
+                explode: true
+                k: "query"
+                n: "page"
+                or: "page"
+                r: false
+                style: "form"
+                t: "`$INTEGER`"
+              }
+            ]
+          }
+          m: "GET"
+          o: "/notes"
+          rs: {
+            kind: "json"
+            media: "application/json"
+          }
+          s: [
+            {
+              lit: "notes"
+            }
+          ]
+          t: {
+            page: {
+              more: "`body.has_more`"
+            }
             req: "`reqdata`"
             res: "`body.items`"
           }
@@ -294,10 +333,12 @@ main: kit: entity: note: {
             ]
             query: [
               {
+                explode: true
                 k: "query"
                 n: "field"
-                or: "field"
+                or: "fields"
                 r: false
+                style: "form"
                 t: "`$STRING`"
               }
             ]
@@ -306,9 +347,12 @@ main: kit: entity: note: {
           o: "/notes/{id}"
           q: {
             exist: [
-              "field"
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {
@@ -371,6 +415,26 @@ main: kit: entity: note: {
       name: "update"
       points: [
         {
+          bf: [
+            "altitude"
+            "author"
+            "body"
+            "created_time"
+            "id"
+            "is_conflict"
+            "is_todo"
+            "latitude"
+            "longitude"
+            "markup_language"
+            "parent_id"
+            "source_url"
+            "title"
+            "todo_completed"
+            "todo_due"
+            "updated_time"
+            "user_created_time"
+            "user_updated_time"
+          ]
           co: {
             id: "PUT /notes/{id}"
             source: "openapi3"
@@ -393,6 +457,10 @@ main: kit: entity: note: {
             exist: [
               "id"
             ]
+          }
+          rs: {
+            kind: "json"
+            media: "application/json"
           }
           s: [
             {

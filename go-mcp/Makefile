@@ -7,13 +7,19 @@ EXT := $(if $(filter windows,$(GOOS)),.exe,)
 
 .PHONY: build build-all clean
 
+# go.mod requires the Go SDK at its release tag. A local build reads the SDK
+# checkout instead, through a workspace file that git ignores.
+go.work:
+	go work init .
+	go work edit -replace github.com/voxgig-sdk/joplin-sdk/go=../go
+
 # Native build for the current machine -> dist/<os>-<arch>/joplin-mcp.
-build:
+build: go.work
 	go build -o $(DIST)/$(GOOS)-$(GOARCH)/$(BINARY)$(EXT) .
 
 # Cross-compiled release binaries: three desktop OSes x amd64/arm64, each named
 # joplin-mcp (+ .exe on windows) inside its own dist/<os>-<arch>/ folder.
-build-all: clean
+build-all: clean go.work
 	GOOS=linux   GOARCH=amd64 go build -o $(DIST)/linux-amd64/$(BINARY) .
 	GOOS=linux   GOARCH=arm64 go build -o $(DIST)/linux-arm64/$(BINARY) .
 	GOOS=darwin  GOARCH=amd64 go build -o $(DIST)/darwin-amd64/$(BINARY) .

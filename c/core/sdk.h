@@ -23,6 +23,14 @@
 #ifndef JOPLIN_SDK_H
 #define JOPLIN_SDK_H
 
+// Written by `make` beside this header: each global name the SDK's headers
+// declare, renamed to carry its own prefix. The SDK itself is compiled with
+// prefix.h, which renames every name it defines. First, so the vendored
+// headers below are renamed as well.
+#ifndef JOPLIN_SDK_UNPREFIXED
+#include "prefix_api.h"
+#endif
+
 #include "voxgig_struct.h"
 
 #include <stdbool.h>
@@ -52,9 +60,15 @@ typedef struct PNError {
   char* msg;   // human message
   voxgig_value* result; // cleaned snapshot (NULL until makeError)
   voxgig_value* spec;   // cleaned snapshot (NULL until makeError)
+  int status;           // HTTP status, -1 when there was no response
 } PNError;
 
 PNError* pn_error_new(const char* code, const char* msg);
+bool pn_error_not_found(const PNError* e);
+// The error as a record and as its default print: the message and the
+// cleaned snapshots, nothing the pipeline holds live. Malloc'd string.
+voxgig_value* pn_error_to_value(PNError* e);
+char* pn_error_str(PNError* e);
 
 // ===========================================================================
 // Value helpers (mirrors core/helpers.rs). All return owned (unreleased)
@@ -83,6 +97,8 @@ voxgig_value* getpath_c(voxgig_value* store, const char** keys);
 // Convenience: up to a few string keys.
 voxgig_value* getpath2(voxgig_value* store, const char* a, const char* b);
 voxgig_value* getpath3(voxgig_value* store, const char* a, const char* b, const char* c);
+// Whether a comma-separated allow option names the item: whole names, any case.
+bool allow_list_has(voxgig_value* names, const char* item);
 // Property write (no-op when val is not a node). Borrows newval.
 void setp(voxgig_value* val, const char* key, voxgig_value* newval);
 
@@ -140,10 +156,19 @@ typedef struct Control {
   voxgig_value* explain; // Map when supplied, else Noval
   char* actor;
   voxgig_value* paging;  // Map when supplied, else Noval
+  // Cancels the request: a function value answering true once cancelled,
+  // such as cancel_signal() over a flag another thread sets. Else Noval.
+  voxgig_value* signal;
+  char* accept;          // One of the point's declared response types; NULL when none.
 } Control;
 
 Control* control_new(void);
 bool control_has_explain(Control* c);
+bool control_cancelled(Control* c);
+// True once `signal` (a function value, as above) answers true.
+bool signal_cancelled(voxgig_value* signal);
+// A signal reading *flag: set it non-zero, from any thread, to cancel.
+voxgig_value* cancel_signal(volatile int* flag);
 
 // ===========================================================================
 // Operation (mirrors core/operation.rs)
@@ -197,10 +222,14 @@ struct Spec {
   voxgig_value* body;
   char* url;
   char* path;
+  // List: the query parameters prepare_auth placed, the credential the
+  // request sends and the entity's match leaves out.
+  voxgig_value* authquery;
 };
 
 Spec* spec_new(voxgig_value* specmap);
 voxgig_value* spec_to_value(Spec* s);
+bool spec_authquery_has(Spec* s, const char* key);
 // mutable string setters (free old, dup new)
 void spec_set_step(Spec* s, const char* v);
 void spec_set_method(Spec* s, const char* v);
@@ -218,15 +247,29 @@ struct Response {
   voxgig_value* json;
   voxgig_value* body;
   PNError* err;
+  // Set by a transport that could not read a non-blank body as JSON.
+  bool unreadable;
 };
 
 Response* response_new(voxgig_value* resmap);
+
+// A body that is not JSON. An HTTP failure keeps its own error (failed, whose
+// message is extended in place), with the response described; otherwise the
+// code tells a wrong content type from malformed JSON.
+PNError* unreadable_body(Context* ctx, int64_t status, voxgig_value* headers,
+                         voxgig_value* text, voxgig_value* sent, PNError* failed);
+
+// A header's value under its name in any case; "" when it has none.
+const char* response_header(voxgig_value* headers, const char* name);
+
+// A response whose body is bytes: by the model, or by the type it declares.
+bool response_is_binary(voxgig_value* point, const char* type);
 
 // ===========================================================================
 // SdkResult (mirrors core/result.rs)
 // ===========================================================================
 
-// Stream producer attached by the streaming feature.
+// Stream producer, attached by the streaming feature when it is active.
 typedef voxgig_value* (*StreamFn)(void* ud); // returns a List of items
 
 struct SdkResult {
@@ -235,6 +278,7 @@ struct SdkResult {
   char* status_text;
   voxgig_value* headers;
   voxgig_value* body;
+  voxgig_value* text;     // The body verbatim, where the transport read it as text.
   PNError* err;
   voxgig_value* resdata;
   voxgig_value* resmatch;
@@ -285,6 +329,11 @@ struct Fetcher {
 voxgig_value* fetcher_util(Fetcher* self, Context* ctx, const char* url,
                            voxgig_value* fetchdef, PNError** err);
 
+// The SDK's own HTTP/1.1 client (utility/http.c), which fetcher_util calls
+// when no system.fetch is supplied: a transport-shaped response map, or
+// NULL with a fetch_transport error.
+voxgig_value* http_fetch(Context* ctx, const char* url, voxgig_value* fetchdef, PNError** err);
+
 // ===========================================================================
 // Utility bundle (mirrors core/utility_type.rs)
 // ===========================================================================
@@ -300,12 +349,12 @@ voxgig_value* utility_fetch(Utility* u, Context* ctx, const char* url,
                             voxgig_value* fetchdef, PNError** err);
 
 // ===========================================================================
-// Entity (vtable; mirrors core/types.rs Entity + JoplinEntity)
+// Entity (vtable; mirrors core/types.rs Entity + JoplinEntityBase)
 // ===========================================================================
 
 // Every operation resolves to the ENTITY, not the raw data. `list` resolves
 // to a NULL-terminated array of them, one per record; the record is reached
-// through `data`. See AGENTS.md "Entity operations return ENTITIES".
+// through `data`.
 //
 // `voxgig_value` cannot carry an entity - it is a closed data union
 // (UNDEF|NULL|BOOL|INT|DOUBLE|STRING|LIST|MAP|FUNC|SENTINEL), and adding a
@@ -317,18 +366,19 @@ typedef struct EntityVT {
   voxgig_value* (*data)(Entity*, voxgig_value* args);   // args NULL => none
   voxgig_value* (*matchv)(Entity*, voxgig_value* args); // args NULL => none
 
-  // `remove` resolves to the entity, marked. The instance KEEPS the data it
-  // held - a caller can still read what was deleted - but it is no longer a
-  // live record.
+  // A remove resolves to the entity, marked deleted. The instance KEEPS the
+  // data it held - a caller can still read what was deleted - but it is no
+  // longer a live record.
   void (*mark_deleted)(Entity*);
   bool (*deleted)(Entity*);
 
-  // CRUD ops (JoplinEntity). On error set *err and return NULL.
+  // CRUD ops (JoplinEntityBase). On error set *err and return NULL.
   Entity* (*load)(Entity*, voxgig_value* reqmatch, voxgig_value* ctrl, PNError** err);
   // Returns a NULL-terminated Entity* array (never NULL on success).
   Entity** (*list)(Entity*, voxgig_value* reqmatch, voxgig_value* ctrl, PNError** err);
   Entity* (*create)(Entity*, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
   Entity* (*update)(Entity*, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
+  Entity* (*patch)(Entity*, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
   Entity* (*remove)(Entity*, voxgig_value* reqmatch, voxgig_value* ctrl, PNError** err);
 } EntityVT;
 
@@ -353,6 +403,7 @@ typedef struct CtxSpec {
   voxgig_value* config;
   voxgig_value* entopts;
   voxgig_value* options;
+  voxgig_value* cleancfg;
   Entity* entity;
   voxgig_value* shared;
   voxgig_value* data;
@@ -393,6 +444,8 @@ struct Context {
   voxgig_value* config;
   voxgig_value* entopts;
   voxgig_value* options;
+  // The clean registry, beside the options rather than in them.
+  voxgig_value* cleancfg;
   Response* response;
   SdkResult* result;
   Spec* spec;
@@ -407,6 +460,11 @@ struct Context {
 Context* context_new(CtxSpec spec, Context* basectx);
 PNError* context_make_error(Context* ctx, const char* code, const char* msg);
 Utility* context_util(Context* ctx);
+// The context as a record, CLEANED: it leaves the pipeline (a logger, an
+// error dump), while the live fields stay raw for the pipeline's own use.
+// context_str is its JSON, malloc'd.
+voxgig_value* context_to_value(Context* ctx);
+char* context_str(Context* ctx);
 
 // ctx.out helpers.
 void ctx_out_set_point_val(Context* ctx, voxgig_value* v);
@@ -440,7 +498,7 @@ Utility* sdk_get_utility(JoplinSDK* sdk);      // utility_copy
 Context* sdk_get_root_ctx(JoplinSDK* sdk);
 
 // Constructors / prepare / direct are in the generated client.c:
-JoplinSDK* joplin_sdk_new(voxgig_value* options);
+JoplinSDK* joplin_sdk_new(voxgig_value* options, PNError** err);
 JoplinSDK* test_sdk(voxgig_value* testopts, voxgig_value* sdkopts);
 voxgig_value* sdk_prepare(JoplinSDK* sdk, voxgig_value* fetchargs, PNError** err);
 voxgig_value* sdk_direct(JoplinSDK* sdk, voxgig_value* fetchargs, PNError** err);
@@ -478,14 +536,28 @@ void** feature_plugins(const char* name, size_t* n);
 
 voxgig_value* clean_util(Context* ctx, voxgig_value* val);
 char* clean_str(Context* ctx, const char* val); // returns malloc'd
+// Register a secret value the SDK will mask from now on, through a context
+// or straight against the clean registry a feature holds.
+void clean_add_util(Context* ctx, const char* value);
+void clean_add_cfg(voxgig_value* cleancfg, const char* value);
+bool clean_key_util(Context* ctx, const char* key);
+bool clean_secret_util(Context* ctx, const char* key, const char* value);
+voxgig_value* clean_cfg(voxgig_value* cleancfg, voxgig_value* val);
+voxgig_value* clean_make_config(voxgig_value* cleanopts);
+voxgig_value* clean_split_values(voxgig_value* values);
+void clean_add_sensitive_cfg(voxgig_value* cleancfg, voxgig_value* val);
+void clean_add_sensitive_util(Context* ctx, voxgig_value* val);
+void clean_error_util(Context* ctx, PNError* err);
+char* clean_base64(const char* in); // returns malloc'd
 voxgig_value* done_util(Context* ctx, PNError** err);
+void clean_explain_util(Context* ctx);
 voxgig_value* make_error_util(Context* ctx, PNError* err, PNError** out);
 void feature_add_util(Context* ctx, Feature* f);
 void feature_hook_util(Context* ctx, const char* name);
 void feature_init_util(Context* ctx, Feature* f);
 voxgig_value* make_fetch_def_util(Context* ctx, PNError** err);
 Context* make_context_util(CtxSpec spec, Context* basectx);
-voxgig_value* make_options_util(Context* ctx);
+voxgig_value* make_options_util(Context* ctx, PNError** err);
 Response* make_request_util(Context* ctx, PNError** err);
 Response* make_response_util(Context* ctx, PNError** err);
 SdkResult* make_result_util(Context* ctx, PNError** err);
@@ -493,8 +565,23 @@ voxgig_value* make_point_util(Context* ctx, PNError** err);
 Spec* make_spec_util(Context* ctx, PNError** err);
 char* make_url_util(Context* ctx, PNError** err); // malloc'd
 voxgig_value* param_util(Context* ctx, voxgig_value* paramdef);
+voxgig_value* param_value(Context* ctx, voxgig_value* point, const char* key);
+voxgig_value* call_args(Context* ctx, const char* kind); // list of [name, wire, val]
 Spec* prepare_auth_util(Context* ctx, PNError** err);
 voxgig_value* prepare_body_util(Context* ctx);
+// The caller's cookie pieces with every owned cookie removed (utility/prepare_headers.c).
+char* cookie_keep(const char* header, bool (*named)(const char* name, size_t nlen, void* ud), void* ud); // malloc'd, NULL when none
+// The media types a point declares (utility/media.c).
+bool media_is_json(const char* media);
+char* media_accept_of(voxgig_value* point);
+// Every response type a point declares, in model order, as a list.
+voxgig_value* media_declared(voxgig_value* point);
+// The declared type a call names, in its declared spelling; NULL when undeclared.
+const char* media_chosen(voxgig_value* point, const char* accept);
+bool media_is_raw_request(voxgig_value* point);
+bool media_is_json_request(voxgig_value* point);
+void media_headers(voxgig_value* point, voxgig_value* headers);
+voxgig_value* media_raw_body(voxgig_value* reqdata);
 voxgig_value* prepare_headers_util(Context* ctx);
 const char* prepare_method_util(Context* ctx); // static string
 voxgig_value* prepare_params_util(Context* ctx);
@@ -526,6 +613,9 @@ voxgig_value* fopt_list(voxgig_value* options, const char* key); // List or Nova
 // Injectable clock/sleep read from options; call these directly.
 int64_t fopt_now_call(voxgig_value* options);       // now()
 void fopt_sleep_call(voxgig_value* options, int64_t ms);
+// Sleeps as fopt_sleep_call does, polling fetchdef's signal; true once it is
+// cancelled.
+bool fwait(voxgig_value* options, voxgig_value* fetchdef, int64_t ms);
 voxgig_value* fheader_get(voxgig_value* headers, const char* name); // Noval if none
 void fheader_set_default(voxgig_value* headers, const char* name, const char* value);
 bool fres_status(voxgig_value* res, int64_t* out);

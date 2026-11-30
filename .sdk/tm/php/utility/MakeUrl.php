@@ -20,6 +20,22 @@ class JoplinMakeUrl
         $url = \Voxgig\Struct\Struct::join([$spec->base, $spec->prefix, $spec->path, $spec->suffix], '/', true);
         $resmatch = [];
 
+        // Sent with the request, never recorded as the entity's match.
+        $authquery = $spec->authquery ?? [];
+
+        // A route ending in a slash keeps it, as defined or as passed to direct(), for
+        // Django, and a host with no path takes /, or luasocket reads a query as the host.
+        $orig = $ctx->point ? \Voxgig\Struct\Struct::getprop($ctx->point, 'orig') : null;
+        $slashed = (is_string($orig) && str_ends_with($orig, '/'))
+            || (is_string($spec->path) && str_ends_with($spec->path, '/'));
+        if ($slashed && '' === $spec->suffix && !str_ends_with($url, '/')) {
+            $url .= '/';
+        }
+        $authority = strpos($url, '://');
+        if (is_int($authority) && 0 < $authority && false === strpbrk(substr($url, $authority + 3), '/?#')) {
+            $url .= '/';
+        }
+
         $param_items = \Voxgig\Struct\Struct::items($spec->params);
         if ($param_items) {
             foreach ($param_items as $item) {
@@ -28,11 +44,26 @@ class JoplinMakeUrl
                 if ($val !== null && is_string($key)) {
                     $placeholder = '{' . $key . '}';
                     $val_str = is_string($val) ? $val : (string)$val;
+                    // A whole . or .. is a dot segment, which moves the request to another route.
+                    if ('.' === $val_str || '..' === $val_str) {
+                        return ['', $ctx->make_error('url_param_invalid',
+                            'URL path parameter ' . $key . ' cannot be "' . $val_str . '".')];
+                    }
                     $encoded = \Voxgig\Struct\Struct::escurl($val_str);
                     $url = str_replace($placeholder, $encoded, $url);
                     $resmatch[$key] = $val;
                 }
             }
+        }
+
+        // A placeholder left in the route would send the request to the wrong
+        // route. The base's own placeholders are server variables, resolved
+        // with the options.
+        $base = is_string($spec->base) ? rtrim($spec->base, '/') : '';
+        $route = str_starts_with($url, $base) ? substr($url, strlen($base)) : $url;
+        if (preg_match_all('/\{[^{}\/]+\}/', $route, $unfilled) > 0) {
+            return ['', $ctx->make_error('url_param_missing',
+                'URL path has no value for ' . implode(', ', $unfilled[0]) . '.')];
         }
 
         // Append query string from spec.query.
@@ -46,7 +77,9 @@ class JoplinMakeUrl
                     $val_str = is_string($val) ? $val : (string)$val;
                     $url .= $qsep . \Voxgig\Struct\Struct::escurl($key) . '=' . \Voxgig\Struct\Struct::escurl($val_str);
                     $qsep = '&';
-                    $resmatch[$key] = $val;
+                    if (!in_array($key, $authquery, true)) {
+                        $resmatch[$key] = $val;
+                    }
                 }
             }
         }
